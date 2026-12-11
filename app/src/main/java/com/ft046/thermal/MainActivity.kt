@@ -37,28 +37,21 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    log("USB подключено. Запуск проверки...")
+                    log("USB подключено физически. Сканирование...")
                     scanUsbDevices()
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    log("USB устройство отключено")
+                    log("USB отключено")
                 }
                 ACTION_USB_PERMISSION -> {
-                    synchronized(this) {
-                        val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                        }
-
-                        val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                        if (granted && device != null) {
-                            log("Доступ разрешен для: ${device.deviceName} (VID: ${device.vendorId})")
-                            handleDevice(device)
-                        } else {
-                            log("ОТКАЗАНО в доступе для: ${device?.deviceName}")
-                        }
+                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    log("Разрешение получено: $granted")
+                    if (granted) {
+                        // Не читаем EXTRA_DEVICE во избежание бага Android 13/14,
+                        // а сразу пересканируем список разрешенных устройств
+                        scanUsbDevices()
+                    } else {
+                        log("Пользователь отклонил запрос прав USB")
                     }
                 }
             }
@@ -73,7 +66,6 @@ class MainActivity : AppCompatActivity() {
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
         uartController = Ft046UartController(this)
 
-        // Регистрация системных событий подключения USB
         val filter = IntentFilter().apply {
             addAction(ACTION_USB_PERMISSION)
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
@@ -90,11 +82,11 @@ class MainActivity : AppCompatActivity() {
         scanUsbDevices()
     }
 
-    private fun log(message: String) {
+    private fun log(msg: String) {
         runOnUiThread {
-            val currentText = binding.tvStatus.text.toString()
-            val lines = currentText.split("\n").takeLast(12).toMutableList()
-            lines.add(message)
+            val text = binding.tvStatus.text.toString()
+            val lines = text.split("\n").takeLast(14).toMutableList()
+            lines.add(msg)
             binding.tvStatus.text = lines.joinToString("\n")
         }
     }
@@ -106,13 +98,13 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnConnectUart.setOnClickListener {
             val ok = uartController.connect()
-            log(if (ok) "UART подключен!" else "Ошибка подключения UART")
+            log(if (ok) "UART подключен!" else "UART не отвечает")
         }
 
         binding.btnNuc.setOnClickListener {
             if (uartController.isConnected()) {
                 uartController.triggerShutter()
-                log("Команда NUC отправлена")
+                log("NUC калибровка отправлена")
             } else {
                 Toast.makeText(this, "Подключите UART", Toast.LENGTH_SHORT).show()
             }
@@ -123,7 +115,7 @@ class MainActivity : AppCompatActivity() {
                 currentZoom = (currentZoom + 1) % 4
                 uartController.setZoom(currentZoom)
                 binding.btnZoom.text = "Zoom: ${1 shl currentZoom}x"
-                log("Zoom изменен: ${1 shl currentZoom}x")
+                log("Зум: ${1 shl currentZoom}x")
             }
         }
 
@@ -131,7 +123,7 @@ class MainActivity : AppCompatActivity() {
             if (uartController.isConnected()) {
                 currentPalette = (currentPalette + 1) % 6
                 uartController.setPaletteMode(currentPalette)
-                log("Палитра переключена: $currentPalette")
+                log("Палитра: $currentPalette")
             }
         }
 
@@ -145,23 +137,19 @@ class MainActivity : AppCompatActivity() {
         log("Найдено USB устройств: ${deviceList.size}")
 
         if (deviceList.isEmpty()) {
-            log("ВНИМАНИЕ: Телефон не видит устройств на шине USB.")
+            log("Шина пуста. Проверьте OTG/кабель.")
             return
         }
 
-        var index = 0
         for (device in deviceList.values) {
-            index++
             val isSerial = isSerialDevice(device)
-            val typeStr = if (isSerial) "[UART адаптер]" else "[Камера / Видео]"
-            log("#$index: $typeStr VID:${device.vendorId} PID:${device.productId}")
+            val name = if (isSerial) "[UART]" else "[Камера]"
+            log("$name VID:${device.vendorId} PID:${device.productId}")
 
             if (!usbManager.hasPermission(device)) {
                 log("Запрос разрешения для VID:${device.vendorId}...")
                 val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_MUTABLE else 0
-                val intent = Intent(ACTION_USB_PERMISSION).apply {
-                    setPackage(packageName)
-                }
+                val intent = Intent(ACTION_USB_PERMISSION).apply { setPackage(packageName) }
                 val pi = PendingIntent.getBroadcast(this, device.deviceId, intent, flags)
                 usbManager.requestPermission(device, pi)
             } else {
@@ -177,10 +165,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleDevice(device: UsbDevice) {
         if (isSerialDevice(device)) {
-            val connected = uartController.connect(device)
-            log("UART: " + if (connected) "Готов" else "Ошибка")
+            val ok = uartController.connect(device)
+            log("UART: " + if (ok) "Подключен" else "Ошибка")
         } else {
-            log("Запуск видеопотока с VID:${device.vendorId}...")
+            log("Запуск видеопотока VID:${device.vendorId}...")
             videoReceiver?.stop()
             videoReceiver = UsbBulkVideoReceiver(usbManager, device, ::log) { bitmap ->
                 runOnUiThread {
@@ -202,7 +190,7 @@ class MainActivity : AppCompatActivity() {
         videoRecorder = VideoRecorder(videoFile, 640, 512).apply { start() }
         isRecording = true
         binding.btnRecord.alpha = 0.5f
-        log("Запись начата: ${videoFile.name}")
+        log("Запись начата")
     }
 
     private fun stopRecording() {
@@ -210,7 +198,7 @@ class MainActivity : AppCompatActivity() {
         videoRecorder = null
         isRecording = false
         binding.btnRecord.alpha = 1.0f
-        log("Запись сохранена")
+        log("Запись остановлена")
     }
 
     override fun onDestroy() {
