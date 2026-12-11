@@ -7,6 +7,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -38,7 +40,7 @@ class MainActivity : AppCompatActivity() {
     private var isRecording = false
     private var currentZoom = 0
     private var currentPalette = 0
-    private var isRequesting = false
+    private var targetDevice: UsbDevice? = null
 
     private val hideHandler = Handler(Looper.getMainLooper())
     private val hideControlsRunnable = Runnable { hideControls() }
@@ -47,18 +49,24 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    log("Событие: USB подключено. Опрос шины...")
-                    scanUsbDevices()
+                    log("USB подключено. Запуск диагностики...")
+                    checkUsbAndRequest()
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    log("Событие: USB отключено")
+                    log("USB устройство отключено.")
+                    videoReceiver?.stop()
+                    videoReceiver = null
                 }
                 ACTION_USB_PERMISSION -> {
-                    isRequesting = false
-                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    log("Ответ на запрос прав: granted=$granted")
-                    // Вне зависимости от ответа пересканируем, пробуя прямой openDevice
-                    scanUsbDevices()
+                    synchronized(this) {
+                        val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                        log("Результат запроса прав: granted=$granted")
+                        if (granted) {
+                            targetDevice?.let { startCamera(it) }
+                        } else {
+                            log("ОШИБКА: Доступ к USB не был предоставлен пользователем.")
+                        }
+                    }
                 }
             }
         }
@@ -85,21 +93,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         setupButtons()
-
-        // Проверяем, не было ли передано устройство прямо в Intent запуска
-        val deviceFromIntent: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-        }
-
-        if (deviceFromIntent != null) {
-            log("Камера получена из системного Intent запуска: VID:0x${deviceFromIntent.vendorId.toString(16)}")
-            handleDevice(deviceFromIntent)
-        } else {
-            scanUsbDevices()
-        }
+        checkAndroidCameraSubsystem()
+        checkUsbAndRequest()
 
         scheduleHideControls()
     }
@@ -111,6 +106,121 @@ class MainActivity : AppCompatActivity() {
                 binding.logScrollView.fullScroll(View.FOCUS_DOWN)
             }
         }
+    }
+
+    // Проверка, видит ли Android камеру через стандартный сервис Camera2
+    private fun checkAndroidCameraSubsystem() {
+        try {
+            val camManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraIds = camManager.cameraIdList
+            log("--- ПРОВЕРКА CAMERA2 API ---")
+            log("Камер в ОС: ${cameraIds.size}")
+            var externalFound = false
+            for (id in cameraIds) {
+                val chars = camManager.getCameraCharacteristics(id)
+                val facing = chars.get(CameraCharacteristics.LENS_FACING)
+                if (facing == CameraCharacteristics.LENS_FACING_EXTERNAL) {
+                    log("-> Обнаружена внешняя USB-камера в Camera2 (ID=$id)")
+                    externalFound = true
+                }
+            }
+            if (!externalFound) {
+                log("-> Внешняя UVC камера не захвачена системой (свободна для Host API).")
+            }
+        } catch (e: Exception) {
+            log("Camera2 ошибка: ${e.message}")
+        }
+    }
+
+    // Полный опрос дескрипторов протокола камеры
+    private fun dumpDeviceProtocol(device: UsbDevice) {
+        log("=== ДИАГНОСТИКА ПРОТОКОЛА УСТРОЙСТВА ===")
+        log("Имя: ${device.deviceName}")
+        log("VID: 0x${Integer.toHexString(device.vendorId)} (${device.vendorId})")
+        log("PID: 0x${Integer.toHexString(device.productId)} (${device.productId})")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            log("Производитель: ${device.manufacturerName ?: "н/д"}")
+            log("Продукт: ${device.productName ?: "н/д"}")
+        }
+        log("Конфигураций: ${device.configurationCount}")
+
+        for (c in 0 until device.configurationCount) {
+            val config = device.getConfiguration(c)
+            log("Config #$c (MaxPower: ${config.maxPower * 2} mA, Интерфейсов: ${config.interfaceCount}):")
+
+            for (i in 0 until config.interfaceCount) {
+                val uif = config.getInterface(i)
+                val classDesc = when (uif.interfaceClass) {
+                    14 -> "UVC Video (Класс 14)"
+                    2 -> "CDC-ACM Control (Класс 2)"
+                    10 -> "CDC Data (Класс 10)"
+                    255 -> "Vendor-Specific (Класс 255)"
+                    else -> "Класс ${uif.interfaceClass}"
+                }
+                val subDesc = when (uif.interfaceSubclass) {
+                    1 -> "Video Control"
+                    2 -> "Video Streaming"
+                    else -> "Subclass ${uif.interfaceSubclass}"
+                }
+
+                log("  Intf #${uif.id} [Alt:${uif.alternateSetting}]: $classDesc / $subDesc (EPs: ${uif.endpointCount})")
+
+                for (e in 0 until uif.endpointCount) {
+                    val ep = uif.getEndpoint(e)
+                    val dir = if (ep.direction == UsbConstants.USB_DIR_IN) "IN (чтение)" else "OUT (запись)"
+                    val type = when (ep.type) {
+                        UsbConstants.USB_ENDPOINT_XFER_BULK -> "BULK"
+                        UsbConstants.USB_ENDPOINT_XFER_ISOC -> "ISOC"
+                        UsbConstants.USB_ENDPOINT_XFER_INT -> "INT"
+                        else -> "CTRL"
+                    }
+                    log("    EP #${ep.endpointNumber} (0x${Integer.toHexString(ep.address)}): $type $dir, пакет: ${ep.maxPacketSize} B")
+                }
+            }
+        }
+        log("=========================================")
+    }
+
+    private fun checkUsbAndRequest() {
+        val deviceList = usbManager.deviceList
+        log("Сканирование шины: найдено ${deviceList.size} устройств.")
+
+        if (deviceList.isEmpty()) {
+            log("Внимание: На шине нет устройств. Проверьте кабель/питание.")
+            return
+        }
+
+        // Берем первое найденное USB-устройство
+        val device = deviceList.values.first()
+        targetDevice = device
+
+        // Выводим дескрипторы протокола в лог
+        dumpDeviceProtocol(device)
+
+        if (usbManager.hasPermission(device)) {
+            log("Разрешение уже предоставлено! Запуск...")
+            startCamera(device)
+        } else {
+            log("Запрос системного разрешения у пользователя...")
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_MUTABLE else 0
+            val intent = Intent(ACTION_USB_PERMISSION).apply { setPackage(packageName) }
+            val pi = PendingIntent.getBroadcast(this, device.deviceId, intent, flags)
+            usbManager.requestPermission(device, pi)
+        }
+    }
+
+    private fun startCamera(device: UsbDevice) {
+        log("Открытие видеопотока FT046...")
+        videoReceiver?.stop()
+        videoReceiver = UsbBulkVideoReceiver(usbManager, device, ::log) { bitmap ->
+            runOnUiThread {
+                binding.cameraView.setImageBitmap(bitmap)
+                if (isRecording) {
+                    videoRecorder?.encodeFrame(bitmap)
+                }
+            }
+        }
+        videoReceiver?.start()
     }
 
     private fun scheduleHideControls() {
@@ -148,14 +258,15 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnScanUsb.setOnClickListener {
             scheduleHideControls()
-            isRequesting = false
-            scanUsbDevices()
+            checkUsbAndRequest()
         }
 
         binding.btnConnectUart.setOnClickListener {
             scheduleHideControls()
-            val ok = uartController.connect()
-            log(if (ok) "UART подключен!" else "UART не отвечает")
+            targetDevice?.let { dev ->
+                val ok = uartController.connect(dev)
+                log(if (ok) "UART подключен!" else "UART не ответил")
+            } ?: log("Камера не определена")
         }
 
         binding.btnNuc.setOnClickListener {
@@ -164,7 +275,7 @@ class MainActivity : AppCompatActivity() {
                 uartController.triggerShutter()
                 log("NUC калибровка отправлена")
             } else {
-                Toast.makeText(this, "UART не активен", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Подключите UART кнопкой", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -189,96 +300,6 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnRecord.setOnClickListener {
             if (isRecording) stopRecording() else startRecording()
-        }
-    }
-
-    private fun scanUsbDevices() {
-        val deviceList = usbManager.deviceList
-        log("--- СКАНИРОВАНИЕ USB ---")
-        log("Устройств в системе: ${deviceList.size}")
-
-        if (deviceList.isEmpty()) {
-            log("Шина USB пуста.")
-            return
-        }
-
-        for (device in deviceList.values) {
-            val hexVid = Integer.toHexString(device.vendorId)
-            val hexPid = Integer.toHexString(device.productId)
-            log("Найдено: VID:0x$hexVid PID:0x$hexPid (${device.deviceName})")
-
-            // Пробуем прямой тест открытия (если система уже дала права в первом окне)
-            val testConn = try { usbManager.openDevice(device) } catch (_: Exception) { null }
-            if (testConn != null) {
-                testConn.close()
-                log("Доступ к устройству уже подтвержден системой!")
-                handleDevice(device)
-                continue
-            }
-
-            // Если прямого доступа нет, проверяем через hasPermission
-            if (usbManager.hasPermission(device)) {
-                handleDevice(device)
-            } else {
-                if (!isRequesting) {
-                    isRequesting = true
-                    log("Запрос разрешения у пользователя для VID:0x$hexVid...")
-                    val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_MUTABLE else 0
-                    val intent = Intent(ACTION_USB_PERMISSION).apply { setPackage(packageName) }
-                    val pi = PendingIntent.getBroadcast(this, device.deviceId, intent, flags)
-                    usbManager.requestPermission(device, pi)
-                }
-            }
-        }
-    }
-
-    private fun hasVideoCapabilities(device: UsbDevice): Boolean {
-        for (i in 0 until device.interfaceCount) {
-            val uif = device.getInterface(i)
-            // UVC Video Class = 14
-            if (uif.interfaceClass == 14) return true
-            for (e in 0 until uif.endpointCount) {
-                val ep = uif.getEndpoint(e)
-                if (ep.direction == UsbConstants.USB_DIR_IN &&
-                    (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK || ep.type == UsbConstants.USB_ENDPOINT_XFER_ISOC)
-                ) {
-                    // Если это не интерфейс CDC-модема (класс 2 или 10)
-                    if (uif.interfaceClass != 2 && uif.interfaceClass != 10) return true
-                }
-            }
-        }
-        return false
-    }
-
-    private fun isSerialCapable(device: UsbDevice): Boolean {
-        val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
-        return drivers.any { it.device.deviceId == device.deviceId }
-    }
-
-    private fun handleDevice(device: UsbDevice) {
-        val isVideo = hasVideoCapabilities(device)
-        val isSerial = isSerialCapable(device)
-        log("Конфигурация устройства: Видео=$isVideo, UART=$isSerial")
-
-        // 1. Запуск видео (если есть видео-интерфейс или эндпоинт)
-        if (isVideo) {
-            log("Запуск видеопотока FT046...")
-            videoReceiver?.stop()
-            videoReceiver = UsbBulkVideoReceiver(usbManager, device, ::log) { bitmap ->
-                runOnUiThread {
-                    binding.cameraView.setImageBitmap(bitmap)
-                    if (isRecording) {
-                        videoRecorder?.encodeFrame(bitmap)
-                    }
-                }
-            }
-            videoReceiver?.start()
-        }
-
-        // 2. Параллельный запуск UART (если есть порт команд на том же или отдельном чипе)
-        if (isSerial) {
-            val ok = uartController.connect(device)
-            log("UART интерфейс: " + if (ok) "Активирован (115200)" else "Не ответил")
         }
     }
 
