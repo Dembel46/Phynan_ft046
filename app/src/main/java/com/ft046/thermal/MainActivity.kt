@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
@@ -37,31 +38,27 @@ class MainActivity : AppCompatActivity() {
     private var isRecording = false
     private var currentZoom = 0
     private var currentPalette = 0
+    private var isRequesting = false
 
-    // Автоматическое скрытие панели кнопок
     private val hideHandler = Handler(Looper.getMainLooper())
-    private val hideControlsRunnable = Runnable {
-        hideControls()
-    }
+    private val hideControlsRunnable = Runnable { hideControls() }
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    log("USB подключено. Запуск сканирования...")
+                    log("Событие: USB подключено. Опрос шины...")
                     scanUsbDevices()
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    log("USB устройство отключено")
+                    log("Событие: USB отключено")
                 }
                 ACTION_USB_PERMISSION -> {
+                    isRequesting = false
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    log("Разрешение получено: $granted")
-                    if (granted) {
-                        scanUsbDevices()
-                    } else {
-                        log("Пользователь отклонил запрос USB")
-                    }
+                    log("Ответ на запрос прав: granted=$granted")
+                    // Вне зависимости от ответа пересканируем, пробуя прямой openDevice
+                    scanUsbDevices()
                 }
             }
         }
@@ -88,16 +85,28 @@ class MainActivity : AppCompatActivity() {
         }
 
         setupButtons()
-        scanUsbDevices()
 
-        // Запуск таймера автоскрытия кнопок через 5 секунд после старта
+        // Проверяем, не было ли передано устройство прямо в Intent запуска
+        val deviceFromIntent: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        }
+
+        if (deviceFromIntent != null) {
+            log("Камера получена из системного Intent запуска: VID:0x${deviceFromIntent.vendorId.toString(16)}")
+            handleDevice(deviceFromIntent)
+        } else {
+            scanUsbDevices()
+        }
+
         scheduleHideControls()
     }
 
     private fun log(msg: String) {
         runOnUiThread {
             binding.tvStatus.append("$msg\n")
-            // Автопрокрутка вниз при поступлении новых сообщений
             binding.logScrollView.post {
                 binding.logScrollView.fullScroll(View.FOCUS_DOWN)
             }
@@ -106,7 +115,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleHideControls() {
         hideHandler.removeCallbacks(hideControlsRunnable)
-        hideHandler.postDelayed(hideControlsRunnable, 4000) // скрыть через 4 секунды
+        hideHandler.postDelayed(hideControlsRunnable, 4000)
     }
 
     private fun hideControls() {
@@ -121,7 +130,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupButtons() {
-        // Кнопка ручного открытия/закрытия панели кнопок
         binding.btnToggleControls.setOnClickListener {
             if (binding.controlsContainer.visibility == View.VISIBLE) {
                 hideHandler.removeCallbacks(hideControlsRunnable)
@@ -131,17 +139,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Копирование всего лога в буфер обмена
         binding.btnCopyLog.setOnClickListener {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = ClipData.newPlainText("FT046 Log", binding.tvStatus.text.toString())
             clipboard.setPrimaryClip(clip)
-            Toast.makeText(this, "Лог скопирован в буфер обмена!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Лог скопирован!", Toast.LENGTH_SHORT).show()
         }
 
-        // Любое нажатие на кнопки управления сбрасывает таймер их скрытия
         binding.btnScanUsb.setOnClickListener {
             scheduleHideControls()
+            isRequesting = false
             scanUsbDevices()
         }
 
@@ -155,9 +162,9 @@ class MainActivity : AppCompatActivity() {
             scheduleHideControls()
             if (uartController.isConnected()) {
                 uartController.triggerShutter()
-                log("NUC затвор отправлен")
+                log("NUC калибровка отправлена")
             } else {
-                Toast.makeText(this, "Подключите UART", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "UART не активен", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -188,41 +195,74 @@ class MainActivity : AppCompatActivity() {
     private fun scanUsbDevices() {
         val deviceList = usbManager.deviceList
         log("--- СКАНИРОВАНИЕ USB ---")
-        log("Всего устройств на шине: ${deviceList.size}")
+        log("Устройств в системе: ${deviceList.size}")
 
         if (deviceList.isEmpty()) {
-            log("Шина USB пуста. Проверьте OTG/кабель.")
+            log("Шина USB пуста.")
             return
         }
 
         for (device in deviceList.values) {
-            val isSerial = isSerialDevice(device)
-            val name = if (isSerial) "[UART]" else "[Камера]"
-            log("$name VID:${device.vendorId} (0x${device.vendorId.toString(16)}) PID:${device.productId} (0x${device.productId.toString(16)})")
+            val hexVid = Integer.toHexString(device.vendorId)
+            val hexPid = Integer.toHexString(device.productId)
+            log("Найдено: VID:0x$hexVid PID:0x$hexPid (${device.deviceName})")
 
-            if (!usbManager.hasPermission(device)) {
-                log("Запрос прав для VID:${device.vendorId}...")
-                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_MUTABLE else 0
-                val intent = Intent(ACTION_USB_PERMISSION).apply { setPackage(packageName) }
-                val pi = PendingIntent.getBroadcast(this, device.deviceId, intent, flags)
-                usbManager.requestPermission(device, pi)
-            } else {
+            // Пробуем прямой тест открытия (если система уже дала права в первом окне)
+            val testConn = try { usbManager.openDevice(device) } catch (_: Exception) { null }
+            if (testConn != null) {
+                testConn.close()
+                log("Доступ к устройству уже подтвержден системой!")
                 handleDevice(device)
+                continue
+            }
+
+            // Если прямого доступа нет, проверяем через hasPermission
+            if (usbManager.hasPermission(device)) {
+                handleDevice(device)
+            } else {
+                if (!isRequesting) {
+                    isRequesting = true
+                    log("Запрос разрешения у пользователя для VID:0x$hexVid...")
+                    val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_MUTABLE else 0
+                    val intent = Intent(ACTION_USB_PERMISSION).apply { setPackage(packageName) }
+                    val pi = PendingIntent.getBroadcast(this, device.deviceId, intent, flags)
+                    usbManager.requestPermission(device, pi)
+                }
             }
         }
     }
 
-    private fun isSerialDevice(device: UsbDevice): Boolean {
+    private fun hasVideoCapabilities(device: UsbDevice): Boolean {
+        for (i in 0 until device.interfaceCount) {
+            val uif = device.getInterface(i)
+            // UVC Video Class = 14
+            if (uif.interfaceClass == 14) return true
+            for (e in 0 until uif.endpointCount) {
+                val ep = uif.getEndpoint(e)
+                if (ep.direction == UsbConstants.USB_DIR_IN &&
+                    (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK || ep.type == UsbConstants.USB_ENDPOINT_XFER_ISOC)
+                ) {
+                    // Если это не интерфейс CDC-модема (класс 2 или 10)
+                    if (uif.interfaceClass != 2 && uif.interfaceClass != 10) return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isSerialCapable(device: UsbDevice): Boolean {
         val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
         return drivers.any { it.device.deviceId == device.deviceId }
     }
 
     private fun handleDevice(device: UsbDevice) {
-        if (isSerialDevice(device)) {
-            val ok = uartController.connect(device)
-            log("UART статус: " + if (ok) "Подключен" else "Ошибка")
-        } else {
-            log("Инициализация камеры VID:${device.vendorId}...")
+        val isVideo = hasVideoCapabilities(device)
+        val isSerial = isSerialCapable(device)
+        log("Конфигурация устройства: Видео=$isVideo, UART=$isSerial")
+
+        // 1. Запуск видео (если есть видео-интерфейс или эндпоинт)
+        if (isVideo) {
+            log("Запуск видеопотока FT046...")
             videoReceiver?.stop()
             videoReceiver = UsbBulkVideoReceiver(usbManager, device, ::log) { bitmap ->
                 runOnUiThread {
@@ -233,6 +273,12 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             videoReceiver?.start()
+        }
+
+        // 2. Параллельный запуск UART (если есть порт команд на том же или отдельном чипе)
+        if (isSerial) {
+            val ok = uartController.connect(device)
+            log("UART интерфейс: " + if (ok) "Активирован (115200)" else "Не ответил")
         }
     }
 
