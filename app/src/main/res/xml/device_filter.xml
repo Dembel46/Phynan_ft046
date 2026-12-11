@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Захватывать абсолютно любое подключенное USB устройство -->
-    <usb-device />
+    <!-- Caddx / Phynan FT046 (0x32c9 : 0x2004) -->
+    <usb-device vendor-id="13001" product-id="8196" />
 </resources>
