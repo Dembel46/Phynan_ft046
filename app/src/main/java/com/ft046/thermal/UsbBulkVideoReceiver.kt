@@ -7,6 +7,7 @@ import android.util.Log
 class UsbBulkVideoReceiver(
     private val usbManager: UsbManager,
     private val device: UsbDevice,
+    private val onLog: (String) -> Unit,
     private val onFrameReady: (Bitmap) -> Unit
 ) {
     private val TAG = "BulkVideo"
@@ -17,13 +18,12 @@ class UsbBulkVideoReceiver(
 
     val width = 640
     val height = 512
-    // YUV422 (YUYV) размер: 640 * 512 * 2 = 655360 байт
-    private val frameSize = width * height * 2
+    private val frameSize = width * height * 2 // YUV422
 
     fun start() {
         if (isRunning) return
         isRunning = true
-        workerThread = Thread({ readLoop() }, "FT046-StreamReader").apply { start() }
+        workerThread = Thread({ runLoop() }, "FT046-StreamReader").apply { start() }
     }
 
     fun stop() {
@@ -32,36 +32,45 @@ class UsbBulkVideoReceiver(
         workerThread = null
     }
 
-    private fun readLoop() {
-        var endpoint: UsbEndpoint? = null
-        var usbInterface: UsbInterface? = null
+    private fun runLoop() {
+        var videoInterface: UsbInterface? = null
+        var bulkEndpoint: UsbEndpoint? = null
 
-        // Поиск Bulk IN интерфейса
+        // Поиск интерфейса с Bulk IN эндпоинтом
         for (i in 0 until device.interfaceCount) {
             val uif = device.getInterface(i)
             for (j in 0 until uif.endpointCount) {
                 val ep = uif.getEndpoint(j)
                 if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK && ep.direction == UsbConstants.USB_DIR_IN) {
-                    endpoint = ep
-                    usbInterface = uif
+                    bulkEndpoint = ep
+                    videoInterface = uif
                     break
                 }
             }
-            if (endpoint != null) break
+            if (bulkEndpoint != null) break
         }
 
-        if (endpoint == null || usbInterface == null) {
-            Log.e(TAG, "Bulk IN конечная точка не найдена на устройстве: ${device.deviceName}")
+        if (bulkEndpoint == null || videoInterface == null) {
+            onLog("ОШИБКА: Bulk IN эндпоинт не найден")
             return
         }
 
         val connection = usbManager.openDevice(device)
         if (connection == null) {
-            Log.e(TAG, "Не удалось открыть UsbDeviceConnection. Проверьте права доступа!")
+            onLog("ОШИБКА: openDevice вернул null (нет прав?)")
             return
         }
 
-        connection.claimInterface(usbInterface, true)
+        if (!connection.claimInterface(videoInterface, true)) {
+            onLog("ОШИБКА: Не удалось захватить интерфейс камеры")
+            connection.close()
+            return
+        }
+
+        onLog("Интерфейс камеры захвачен. Инициализация UVC...")
+
+        // Активация передачи UVC (SET_CUR Probe/Commit)
+        sendUvcProbeCommit(connection, videoInterface.id)
 
         val packetBuffer = ByteArray(16384)
         val frameBuffer = ByteArray(frameSize)
@@ -70,29 +79,35 @@ class UsbBulkVideoReceiver(
         val pixelArray = IntArray(width * height)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
 
-        Log.i(TAG, "Потоковое чтение видео запущено...")
+        onLog("Чтение потока начато...")
+
+        var frameCounter = 0L
 
         while (isRunning) {
-            val readBytes = connection.bulkTransfer(endpoint, packetBuffer, packetBuffer.size, 1000)
+            val bytesRead = connection.bulkTransfer(bulkEndpoint, packetBuffer, packetBuffer.size, 1000)
 
-            if (readBytes > 0) {
+            if (bytesRead > 0) {
                 var offset = 0
-                var lengthToCopy = readBytes
+                var payloadLength = bytesRead
 
-                // Отсекаем 12-байтный UVC Bulk Header, если он присутствует (0x0C, 0x8C...)
-                if (readBytes >= 12 && packetBuffer[0] == 0x0C.toByte()) {
+                // Удаление 12-байтного заголовка пакета UVC, если присутствует
+                if (bytesRead >= 12 && packetBuffer[0] == 0x0C.toByte()) {
                     offset = 12
-                    lengthToCopy -= 12
+                    payloadLength -= 12
                 }
 
                 val spaceLeft = frameSize - frameBufferIndex
-                val bytesToAppend = minOf(lengthToCopy, spaceLeft)
+                val toCopy = minOf(payloadLength, spaceLeft)
 
-                System.arraycopy(packetBuffer, offset, frameBuffer, frameBufferIndex, bytesToAppend)
-                frameBufferIndex += bytesToAppend
+                System.arraycopy(packetBuffer, offset, frameBuffer, frameBufferIndex, toCopy)
+                frameBufferIndex += toCopy
 
-                // Когда собрался полный кадр 640x512
                 if (frameBufferIndex >= frameSize) {
+                    frameCounter++
+                    if (frameCounter % 30L == 0L) {
+                        onLog("Кадров получено: $frameCounter")
+                    }
+
                     // Конвертация YUYV (YUV422) в Grayscale ARGB
                     var p = 0
                     for (i in 0 until width * height) {
@@ -106,16 +121,33 @@ class UsbBulkVideoReceiver(
 
                     frameBufferIndex = 0
                 }
-            } else if (readBytes < 0) {
-                // Таймаут или ошибка чтения
-                Thread.sleep(5)
+            } else if (bytesRead < 0) {
+                Thread.sleep(10)
             }
         }
 
         try {
-            connection.releaseInterface(usbInterface)
+            connection.releaseInterface(videoInterface)
             connection.close()
         } catch (_: Exception) {}
-        Log.i(TAG, "Чтение видео остановлено")
+        onLog("Поток остановлен")
+    }
+
+    private fun sendUvcProbeCommit(connection: UsbDeviceConnection, interfaceId: Int) {
+        // Стандартный блок UVC Probe/Commit (26 байт)
+        val uvcProbeData = ByteArray(26)
+        uvcProbeData[0] = 0x01 // bmHint
+        uvcProbeData[2] = 0x01 // bFormatIndex
+        uvcProbeData[3] = 0x01 // bFrameIndex
+        // Frame Interval: 50 fps = 200000 (0x00030D40)
+        uvcProbeData[4] = 0x40.toByte()
+        uvcProbeData[5] = 0x0D.toByte()
+        uvcProbeData[6] = 0x03.toByte()
+        uvcProbeData[7] = 0x00.toByte()
+
+        // SET_CUR VS_PROBE_CONTROL
+        connection.controlTransfer(0x21, 0x01, 0x0100, interfaceId, uvcProbeData, uvcProbeData.size, 1000)
+        // SET_CUR VS_COMMIT_CONTROL
+        connection.controlTransfer(0x21, 0x01, 0x0200, interfaceId, uvcProbeData, uvcProbeData.size, 1000)
     }
 }
