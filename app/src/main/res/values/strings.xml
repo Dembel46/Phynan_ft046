@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">FT046 Thermal</string>
+    <string name="btn_connect_uart">UART Connect</string>
+    <string name="btn_shutter">NUC (Затвор)</string>
+    <string name="btn_zoom">Zoom: 1x</string>
+    <string name="btn_palette">Палитра</string>
+</resources>
