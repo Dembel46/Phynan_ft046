@@ -1,5 +1,6 @@
 package com.ft046.thermal
 
+import android.Manifest
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -7,6 +8,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
@@ -14,6 +16,8 @@ import android.os.Bundle
 import android.view.View
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import com.ft046.thermal.databinding.ActivityMainBinding
 import java.io.File
 import java.text.SimpleDateFormat
@@ -23,6 +27,7 @@ import java.util.Locale
 class MainActivity : AppCompatActivity() {
 
     private val ACTION_USB_PERMISSION = "com.ft046.thermal.USB_PERMISSION"
+    private val REQ_CAMERA_PERMISSION = 1001
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var usbManager: UsbManager
@@ -38,8 +43,8 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    log("USB подключено. Запуск...")
-                    initCamera()
+                    log("USB подключено. Проверка...")
+                    checkPermissionsAndInit()
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     log("USB отключено.")
@@ -48,9 +53,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 ACTION_USB_PERMISSION -> {
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    log("Ответ на запрос прав: granted=$granted")
+                    log("Ответ на запрос USB-прав: granted=$granted")
                     if (granted) {
-                        initCamera()
+                        checkPermissionsAndInit()
+                    } else {
+                        log("ОШИБКА: Пользователь отклонил доступ к USB-устройству")
                     }
                 }
             }
@@ -77,7 +84,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         setupButtons()
-        initCamera()
+        checkPermissionsAndInit()
     }
 
     private fun log(msg: String) {
@@ -89,7 +96,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun initCamera() {
+    // 1. Проверяем системное разрешение на камеру (требование Android 10+)
+    private fun checkPermissionsAndInit() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            log("Запрос системного разрешения КАМЕРЫ...")
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA_PERMISSION)
+            return
+        }
+        // Если системное разрешение есть — запускаем USB-хост
+        initUsbDevice()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CAMERA_PERMISSION) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                log("Разрешение КАМЕРЫ получено! Проверка USB...")
+                initUsbDevice()
+            } else {
+                log("ОШИБКА: Без разрешения КАМЕРЫ Android блокирует USB-видеопоток!")
+                Toast.makeText(this, "Необходимо разрешение на камеру!", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // 2. Инициализация USB-устройства после снятия системной блокировки
+    private fun initUsbDevice() {
         val list = usbManager.deviceList
         val dev = list.values.firstOrNull { it.vendorId == 13001 || it.productId == 8196 } ?: list.values.firstOrNull()
 
@@ -101,10 +133,10 @@ class MainActivity : AppCompatActivity() {
         log("Найдена камера: VID:0x${Integer.toHexString(dev.vendorId)} (${dev.deviceName})")
 
         if (usbManager.hasPermission(dev)) {
-            log("Разрешение подтверждено! Старт видео и управления...")
+            log("USB-доступ подтвержден! Старт драйвера...")
             startDriver(dev)
         } else {
-            log("Запрос прав доступа...")
+            log("Запрос доступа к USB-устройству...")
             val intent = Intent(ACTION_USB_PERMISSION).apply { setPackage(packageName) }
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -146,7 +178,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnPalette.setOnClickListener {
             currentPalette = (currentPalette + 1) % 6
             videoReceiver?.sendCommand(0x0002, 0x00, byteArrayOf(currentPalette.toByte()))
-            log("Палитра ID: $currentPalette")
+            log("Палитра: $currentPalette")
         }
 
         // Свернуть / Развернуть лог
@@ -168,7 +200,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Лог скопирован!", Toast.LENGTH_SHORT).show()
         }
 
-        // Запись видео справа по центру
+        // Кнопка записи видео справа по центру
         binding.btnRecord.setOnClickListener {
             if (isRecording) stopRecording() else startRecording()
         }
