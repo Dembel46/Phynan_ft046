@@ -6,7 +6,7 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <!-- Экран видео -->
+    <!-- Экран видеопотока -->
     <ImageView
         android:id="@+id/cameraView"
         android:layout_width="0dp"
@@ -17,66 +17,119 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
-    <!-- Панель управления слева -->
+    <!-- Левая панель: Кнопки + Большой лог -->
     <LinearLayout
-        android:id="@+id/controlPanel"
-        android:layout_width="220dp"
+        android:id="@+id/leftPanel"
+        android:layout_width="320dp"
         android:layout_height="0dp"
         android:orientation="vertical"
         android:padding="8dp"
-        android:background="#99000000"
+        android:background="#B3000000"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent"
         app:layout_constraintBottom_toBottomOf="parent">
 
-        <Button
-            android:id="@+id/btnScanUsb"
+        <!-- Верхняя полоска: Переключатель панели кнопок и кнопка копирования -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Пересканировать USB"
-            android:textSize="12sp" />
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
 
-        <Button
-            android:id="@+id/btnConnectUart"
+            <Button
+                android:id="@+id/btnToggleControls"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_weight="1"
+                android:text="Управление ▲"
+                android:textSize="11sp"
+                android:padding="0dp" />
+
+            <Button
+                android:id="@+id/btnCopyLog"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginStart="6dp"
+                android:text="Копировать лог"
+                android:textSize="11sp"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp" />
+        </LinearLayout>
+
+        <!-- Сворачиваемый блок кнопок управления -->
+        <LinearLayout
+            android:id="@+id/controlsContainer"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="UART Connect"
-            android:textSize="12sp" />
+            android:orientation="vertical"
+            android:layout_marginTop="4dp">
 
-        <Button
-            android:id="@+id/btnNuc"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="NUC (Затвор)"
-            android:textSize="12sp" />
+            <Button
+                android:id="@+id/btnScanUsb"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:text="Пересканировать USB"
+                android:textSize="11sp"
+                android:padding="0dp" />
 
-        <Button
-            android:id="@+id/btnZoom"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="Zoom: 1x"
-            android:textSize="12sp" />
+            <Button
+                android:id="@+id/btnConnectUart"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:layout_marginTop="2dp"
+                android:text="UART Connect"
+                android:textSize="11sp"
+                android:padding="0dp" />
 
-        <Button
-            android:id="@+id/btnPalette"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="Палитра"
-            android:textSize="12sp" />
+            <Button
+                android:id="@+id/btnNuc"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:layout_marginTop="2dp"
+                android:text="NUC (Затвор)"
+                android:textSize="11sp"
+                android:padding="0dp" />
 
-        <!-- Окно отладки и статуса прямо на экране -->
-        <TextView
-            android:id="@+id/tvStatus"
+            <Button
+                android:id="@+id/btnZoom"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:layout_marginTop="2dp"
+                android:text="Zoom: 1x"
+                android:textSize="11sp"
+                android:padding="0dp" />
+
+            <Button
+                android:id="@+id/btnPalette"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:layout_marginTop="2dp"
+                android:text="Палитра"
+                android:textSize="11sp"
+                android:padding="0dp" />
+        </LinearLayout>
+
+        <!-- Большой вертикальный лог с автоскроллом и возможностью выделения -->
+        <ScrollView
+            android:id="@+id/logScrollView"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1"
             android:layout_marginTop="6dp"
-            android:background="#222222"
-            android:padding="6dp"
-            android:text="Инициализация..."
-            android:textColor="#00FF66"
-            android:textSize="10sp"
-            android:fontFamily="monospace" />
+            android:fillViewport="true"
+            android:background="#222222">
+
+            <TextView
+                android:id="@+id/tvStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:padding="8dp"
+                android:textColor="#00FF66"
+                android:textSize="11sp"
+                android:fontFamily="monospace"
+                android:textIsSelectable="true"
+                android:text="Инициализация приложения...\n" />
+        </ScrollView>
     </LinearLayout>
 
     <!-- Кнопка записи видео СПРАВА ПО ЦЕНТРУ -->
@@ -84,7 +137,7 @@
         android:id="@+id/btnRecord"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginEnd="32dp"
+        android:layout_marginEnd="28dp"
         android:src="@drawable/ic_record"
         app:tint="@null"
         app:backgroundTint="#FF1744"
