@@ -21,7 +21,7 @@ class UsbBulkVideoReceiver(
     fun start() {
         if (isRunning) return
         isRunning = true
-        workerThread = Thread({ readLoop() }, "FT046-Receiver").apply { start() }
+        workerThread = Thread({ runLoop() }, "FT046-Receiver").apply { start() }
     }
 
     fun stop() {
@@ -30,136 +30,119 @@ class UsbBulkVideoReceiver(
         workerThread = null
     }
 
-    private fun readLoop() {
-        var targetInterface: UsbInterface? = null
-        var targetEndpoint: UsbEndpoint? = null
-
+    private fun runLoop() {
         val connection = usbManager.openDevice(device)
         if (connection == null) {
-            onLog("ОШИБКА: openDevice вернул null (нет прав USB)")
+            onLog("ОШИБКА: openDevice вернул null!")
             return
         }
 
-        onLog("Поиск видеоэндпоинта во всех конфигурациях...")
+        onLog("USB-соединение открыто успешно!")
 
-        // Сканируем все конфигурации устройства (для поиска Alternate Settings)
-        val configCount = device.configurationCount
-        for (c in 0 until configCount) {
-            val config = device.getConfiguration(c)
-            for (i in 0 until config.interfaceCount) {
-                val uif = config.getInterface(i)
-                onLog("Config #$c -> Intf #${uif.id} (Alt: ${uif.alternateSetting}, EPs: ${uif.endpointCount})")
+        // По логу: Видеопоток находится на Interface #3, эндпоинт 0x84 (Bulk IN)
+        var videoInterface: UsbInterface? = null
+        var bulkEndpoint: UsbEndpoint? = null
 
+        for (i in 0 until device.interfaceCount) {
+            val uif = device.getInterface(i)
+            if (uif.id == 3 || uif.interfaceClass == 14) {
                 for (e in 0 until uif.endpointCount) {
                     val ep = uif.getEndpoint(e)
-                    val isInput = ep.direction == UsbConstants.USB_DIR_IN
-                    val isVideoType = ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK ||
-                                      ep.type == UsbConstants.USB_ENDPOINT_XFER_ISOC
-
-                    if (isInput && isVideoType) {
-                        targetEndpoint = ep
-                        targetInterface = uif
-                        onLog("Найден рабочий эндпоинт: Addr=0x${ep.address.toString(16)}, Alt=${uif.alternateSetting}")
+                    if (ep.direction == UsbConstants.USB_DIR_IN && ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                        videoInterface = uif
+                        bulkEndpoint = ep
                         break
                     }
                 }
-                if (targetEndpoint != null) break
             }
-            if (targetEndpoint != null) break
+            if (bulkEndpoint != null) break
         }
 
-        // Если через UsbConfiguration не найден, проверяем базовый опрос
-        if (targetInterface == null || targetEndpoint == null) {
+        // Если по ID #3 не нашли, берем любой доступный Bulk IN
+        if (bulkEndpoint == null) {
             for (i in 0 until device.interfaceCount) {
                 val uif = device.getInterface(i)
                 for (e in 0 until uif.endpointCount) {
                     val ep = uif.getEndpoint(e)
-                    if (ep.direction == UsbConstants.USB_DIR_IN) {
-                        targetEndpoint = ep
-                        targetInterface = uif
+                    if (ep.direction == UsbConstants.USB_DIR_IN && ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                        videoInterface = uif
+                        bulkEndpoint = ep
                         break
                     }
                 }
-                if (targetEndpoint != null) break
+                if (bulkEndpoint != null) break
             }
         }
 
-        if (targetInterface == null || targetEndpoint == null) {
-            onLog("КРИТИЧЕСКАЯ ОШИБКА: Видеоэндпоинт отсутствует в дескрипторах!")
+        if (videoInterface == null || bulkEndpoint == null) {
+            onLog("ОШИБКА: Видео-интерфейс #3 не найден")
             connection.close()
             return
         }
 
-        // 1. Захватываем интерфейс
-        if (!connection.claimInterface(targetInterface, true)) {
-            onLog("ОШИБКА: Не удалось захватить интерфейс #${targetInterface.id}")
+        onLog("Захват интерфейса #${videoInterface.id} (EP 0x${Integer.toHexString(bulkEndpoint.address)})...")
+        if (!connection.claimInterface(videoInterface, true)) {
+            onLog("ОШИБКА: Не удалось захватить интерфейс #${videoInterface.id}")
             connection.close()
             return
         }
 
-        // 2. Активируем Alternate Setting (критично для UVC, вывод из спящего режима 0-bandwidth)
-        try {
-            val altSet = connection.setInterface(targetInterface)
-            onLog("Переключение в AltSetting ${targetInterface.alternateSetting}: $altSet")
-        } catch (e: Exception) {
-            onLog("Предупреждение: setInterface выбросил: ${e.message}")
-        }
+        onLog("Интерфейс захвачен! Инициализация потока...")
 
-        // 3. Выполняем согласование UVC (GET_CUR -> SET_CUR)
-        initUvcStream(connection, targetInterface.id)
+        // Активация UVC Probe/Commit
+        initUvcStream(connection, videoInterface.id)
 
         val packet = ByteArray(32768)
         val frameStream = ByteArrayOutputStream(128 * 1024)
         var totalBytesRead = 0L
         var framesCount = 0L
-        var inJpegFrame = false
+        var inJpeg = false
 
-        onLog("Чтение видеопотока запущено...")
+        onLog("Ожидание пакетов MJPEG...")
 
         while (isRunning) {
-            val read = connection.bulkTransfer(targetEndpoint, packet, packet.size, 1000)
+            val read = connection.bulkTransfer(bulkEndpoint, packet, packet.size, 1000)
 
             if (read > 0) {
                 totalBytesRead += read
                 if (totalBytesRead == read.toLong()) {
-                    onLog("Поток пошел: $read байт")
+                    onLog("Первые видеоданные получены: $read B")
                 }
 
-                // Отсекаем UVC Header (байт 0 = длина заголовка, обычно 12 = 0x0C или 2 = 0x02)
                 var offset = 0
+                // Отсекаем UVC Header (если пакет начинается с 0x0C или 0x02)
                 if (read >= 12 && packet[0] == 0x0C.toByte()) {
                     offset = 12
                 } else if (read >= 2 && packet[0] == 0x02.toByte()) {
                     offset = 2
                 }
 
-                // Сборка кадров JPEG по маркерам SOI (FF D8) и EOI (FF D9)
                 for (i in offset until read - 1) {
                     val b1 = packet[i].toInt() and 0xFF
                     val b2 = packet[i + 1].toInt() and 0xFF
 
-                    // Start of Image
+                    // Start of Image (FF D8)
                     if (b1 == 0xFF && b2 == 0xD8) {
                         frameStream.reset()
                         frameStream.write(0xFF)
                         frameStream.write(0xD8)
-                        inJpegFrame = true
+                        inJpeg = true
                         continue
                     }
 
-                    // End of Image
-                    if (inJpegFrame && b1 == 0xFF && b2 == 0xD9) {
+                    // End of Image (FF D9)
+                    if (inJpeg && b1 == 0xFF && b2 == 0xD9) {
                         frameStream.write(0xFF)
                         frameStream.write(0xD9)
-                        inJpegFrame = false
+                        inJpeg = false
 
-                        val jpegBytes = frameStream.toByteArray()
-                        if (jpegBytes.size > 1024) {
-                            val bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+                        val jpeg = frameStream.toByteArray()
+                        if (jpeg.size > 1024) {
+                            val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
                             if (bmp != null) {
                                 framesCount++
                                 if (framesCount % 30L == 0L) {
-                                    onLog("Кадров MJPEG: $framesCount (${jpegBytes.size / 1024} KB)")
+                                    onLog("Кадров MJPEG: $framesCount (${jpeg.size / 1024} KB)")
                                 }
                                 onFrameReady(bmp)
                             }
@@ -168,7 +151,7 @@ class UsbBulkVideoReceiver(
                         continue
                     }
 
-                    if (inJpegFrame) {
+                    if (inJpeg) {
                         frameStream.write(b1)
                     }
                 }
@@ -178,7 +161,7 @@ class UsbBulkVideoReceiver(
         }
 
         try {
-            connection.releaseInterface(targetInterface)
+            connection.releaseInterface(videoInterface)
             connection.close()
         } catch (_: Exception) {}
         onLog("Поток закрыт.")
@@ -186,15 +169,13 @@ class UsbBulkVideoReceiver(
 
     private fun initUvcStream(connection: UsbDeviceConnection, interfaceId: Int) {
         val probe = ByteArray(26)
-        // Запрос текущих параметров видеопотока (UVC GET_CUR)
         val readCur = connection.controlTransfer(0xA1, 0x81, 0x0100, interfaceId, probe, probe.size, 1000)
         if (readCur > 0) {
-            onLog("UVC GET_CUR: $readCur байт получено. Фиксация Commit...")
+            onLog("UVC Probe успешен ($readCur B). Отправка Commit...")
             connection.controlTransfer(0x21, 0x01, 0x0100, interfaceId, probe, probe.size, 1000)
-            val commit = connection.controlTransfer(0x21, 0x01, 0x0200, interfaceId, probe, probe.size, 1000)
-            onLog("UVC Commit статус: $commit")
+            connection.controlTransfer(0x21, 0x01, 0x0200, interfaceId, probe, probe.size, 1000)
         } else {
-            onLog("Камера не требует UVC согласования, поток активен напрямую.")
+            onLog("Прямой запуск потока (без Probe/Commit).")
         }
     }
 }
