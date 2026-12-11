@@ -4,9 +4,9 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/black">
+    android:background="#000000">
 
-    <!-- Экран вывода видеопотока -->
+    <!-- Экран видео -->
     <ImageView
         android:id="@+id/cameraView"
         android:layout_width="0dp"
@@ -17,47 +17,69 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
-    <!-- Панель управления UART слева -->
+    <!-- Панель управления слева -->
     <LinearLayout
         android:id="@+id/controlPanel"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
+        android:layout_width="220dp"
+        android:layout_height="0dp"
         android:orientation="vertical"
-        android:padding="12dp"
-        android:background="@color/panel_bg"
+        android:padding="8dp"
+        android:background="#99000000"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent"
         app:layout_constraintBottom_toBottomOf="parent">
 
         <Button
+            android:id="@+id/btnScanUsb"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Пересканировать USB"
+            android:textSize="12sp" />
+
+        <Button
             android:id="@+id/btnConnectUart"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="@string/btn_connect_uart" />
+            android:text="UART Connect"
+            android:textSize="12sp" />
 
         <Button
             android:id="@+id/btnNuc"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="@string/btn_shutter" />
+            android:text="NUC (Затвор)"
+            android:textSize="12sp" />
 
         <Button
             android:id="@+id/btnZoom"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="@string/btn_zoom" />
+            android:text="Zoom: 1x"
+            android:textSize="12sp" />
 
         <Button
             android:id="@+id/btnPalette"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="@string/btn_palette" />
+            android:text="Палитра"
+            android:textSize="12sp" />
+
+        <!-- Окно отладки и статуса прямо на экране -->
+        <TextView
+            android:id="@+id/tvStatus"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:layout_marginTop="6dp"
+            android:background="#222222"
+            android:padding="6dp"
+            android:text="Инициализация..."
+            android:textColor="#00FF66"
+            android:textSize="10sp"
+            android:fontFamily="monospace" />
     </LinearLayout>
 
-    <!-- Кнопка записи видео: Справа по середине экрана -->
+    <!-- Кнопка записи видео СПРАВА ПО ЦЕНТРУ -->
     <com.google.android.material.floatingactionbutton.FloatingActionButton
         android:id="@+id/btnRecord"
         android:layout_width="wrap_content"
@@ -65,7 +87,7 @@
         android:layout_marginEnd="32dp"
         android:src="@drawable/ic_record"
         app:tint="@null"
-        app:backgroundTint="@color/record_red"
+        app:backgroundTint="#FF1744"
         app:fabSize="normal"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintTop_toTopOf="parent"
