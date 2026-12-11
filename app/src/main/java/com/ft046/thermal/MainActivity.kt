@@ -35,19 +35,30 @@ class MainActivity : AppCompatActivity() {
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (ACTION_USB_PERMISSION == intent?.action) {
-                synchronized(this) {
-                    val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                    }
+            when (intent?.action) {
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    log("USB подключено. Запуск проверки...")
+                    scanUsbDevices()
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    log("USB устройство отключено")
+                }
+                ACTION_USB_PERMISSION -> {
+                    synchronized(this) {
+                        val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                        }
 
-                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
-                        device?.let { handleDeviceConnected(it) }
-                    } else {
-                        Toast.makeText(this@MainActivity, "В доступе к USB отказано", Toast.LENGTH_SHORT).show()
+                        val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                        if (granted && device != null) {
+                            log("Доступ разрешен для: ${device.deviceName} (VID: ${device.vendorId})")
+                            handleDevice(device)
+                        } else {
+                            log("ОТКАЗАНО в доступе для: ${device?.deviceName}")
+                        }
                     }
                 }
             }
@@ -62,50 +73,68 @@ class MainActivity : AppCompatActivity() {
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
         uartController = Ft046UartController(this)
 
-        val filter = IntentFilter(ACTION_USB_PERMISSION)
-        registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        // Регистрация системных событий подключения USB
+        val filter = IntentFilter().apply {
+            addAction(ACTION_USB_PERMISSION)
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
 
-        setupListeners()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(usbReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(usbReceiver, filter)
+        }
+
+        setupButtons()
         scanUsbDevices()
     }
 
-    private fun setupListeners() {
-        // Подключение UART
-        binding.btnConnectUart.setOnClickListener {
-            val connected = uartController.connect()
-            val msg = if (connected) "UART подключен (115200 8N1)" else "Ошибка: UART адаптер не готов"
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    private fun log(message: String) {
+        runOnUiThread {
+            val currentText = binding.tvStatus.text.toString()
+            val lines = currentText.split("\n").takeLast(12).toMutableList()
+            lines.add(message)
+            binding.tvStatus.text = lines.joinToString("\n")
+        }
+    }
+
+    private fun setupButtons() {
+        binding.btnScanUsb.setOnClickListener {
+            scanUsbDevices()
         }
 
-        // Шторка NUC (Калибровка)
+        binding.btnConnectUart.setOnClickListener {
+            val ok = uartController.connect()
+            log(if (ok) "UART подключен!" else "Ошибка подключения UART")
+        }
+
         binding.btnNuc.setOnClickListener {
             if (uartController.isConnected()) {
                 uartController.triggerShutter()
-                Toast.makeText(this, "Команда NUC отправлена", Toast.LENGTH_SHORT).show()
+                log("Команда NUC отправлена")
             } else {
-                Toast.makeText(this, "Сначала подключите UART!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Подключите UART", Toast.LENGTH_SHORT).show()
             }
         }
 
-        // Переключение зума
         binding.btnZoom.setOnClickListener {
             if (uartController.isConnected()) {
                 currentZoom = (currentZoom + 1) % 4
                 uartController.setZoom(currentZoom)
                 binding.btnZoom.text = "Zoom: ${1 shl currentZoom}x"
+                log("Zoom изменен: ${1 shl currentZoom}x")
             }
         }
 
-        // Переключение палитр (White Hot, Black Hot, Rainbow, Ironbow)
         binding.btnPalette.setOnClickListener {
             if (uartController.isConnected()) {
                 currentPalette = (currentPalette + 1) % 6
                 uartController.setPaletteMode(currentPalette)
-                Toast.makeText(this, "Палитра ID: $currentPalette", Toast.LENGTH_SHORT).show()
+                log("Палитра переключена: $currentPalette")
             }
         }
 
-        // Запись видео справа по центру
         binding.btnRecord.setOnClickListener {
             if (isRecording) stopRecording() else startRecording()
         }
@@ -113,34 +142,47 @@ class MainActivity : AppCompatActivity() {
 
     private fun scanUsbDevices() {
         val deviceList = usbManager.deviceList
+        log("Найдено USB устройств: ${deviceList.size}")
+
         if (deviceList.isEmpty()) {
-            Toast.makeText(this, "USB устройства не найдены", Toast.LENGTH_LONG).show()
+            log("ВНИМАНИЕ: Телефон не видит устройств на шине USB.")
             return
         }
 
+        var index = 0
         for (device in deviceList.values) {
+            index++
+            val isSerial = isSerialDevice(device)
+            val typeStr = if (isSerial) "[UART адаптер]" else "[Камера / Видео]"
+            log("#$index: $typeStr VID:${device.vendorId} PID:${device.productId}")
+
             if (!usbManager.hasPermission(device)) {
-                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
-                val permissionIntent = PendingIntent.getBroadcast(this, 0, Intent(ACTION_USB_PERMISSION), flags)
-                usbManager.requestPermission(device, permissionIntent)
+                log("Запрос разрешения для VID:${device.vendorId}...")
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_MUTABLE else 0
+                val intent = Intent(ACTION_USB_PERMISSION).apply {
+                    setPackage(packageName)
+                }
+                val pi = PendingIntent.getBroadcast(this, device.deviceId, intent, flags)
+                usbManager.requestPermission(device, pi)
             } else {
-                handleDeviceConnected(device)
+                handleDevice(device)
             }
         }
     }
 
-    private fun handleDeviceConnected(device: UsbDevice) {
-        // Проверяем, является ли устройство UART-мостом
-        val serialDrivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
-        val isSerial = serialDrivers.any { it.device.deviceId == device.deviceId }
+    private fun isSerialDevice(device: UsbDevice): Boolean {
+        val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
+        return drivers.any { it.device.deviceId == device.deviceId }
+    }
 
-        if (isSerial) {
-            uartController.connect(device)
-            Toast.makeText(this, "UART определен и подключен", Toast.LENGTH_SHORT).show()
+    private fun handleDevice(device: UsbDevice) {
+        if (isSerialDevice(device)) {
+            val connected = uartController.connect(device)
+            log("UART: " + if (connected) "Готов" else "Ошибка")
         } else {
-            // Иначе инициализируем как видеокамеру FT046
+            log("Запуск видеопотока с VID:${device.vendorId}...")
             videoReceiver?.stop()
-            videoReceiver = UsbBulkVideoReceiver(usbManager, device) { bitmap ->
+            videoReceiver = UsbBulkVideoReceiver(usbManager, device, ::log) { bitmap ->
                 runOnUiThread {
                     binding.cameraView.setImageBitmap(bitmap)
                     if (isRecording) {
@@ -149,7 +191,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             videoReceiver?.start()
-            Toast.makeText(this, "Видеокамера запущена", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -161,7 +202,7 @@ class MainActivity : AppCompatActivity() {
         videoRecorder = VideoRecorder(videoFile, 640, 512).apply { start() }
         isRecording = true
         binding.btnRecord.alpha = 0.5f
-        Toast.makeText(this, "Запись: ${videoFile.name}", Toast.LENGTH_SHORT).show()
+        log("Запись начата: ${videoFile.name}")
     }
 
     private fun stopRecording() {
@@ -169,7 +210,7 @@ class MainActivity : AppCompatActivity() {
         videoRecorder = null
         isRecording = false
         binding.btnRecord.alpha = 1.0f
-        Toast.makeText(this, "Видео сохранено", Toast.LENGTH_SHORT).show()
+        log("Запись сохранена")
     }
 
     override fun onDestroy() {
