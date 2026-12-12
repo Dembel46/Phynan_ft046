@@ -18,7 +18,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.ft046.thermal.databinding.ActivityMainBinding
-import com.hoho.android.usbserial.driver.UsbSerialProber
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -31,7 +30,6 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var usbManager: UsbManager
-    private lateinit var uartController: Ft046UartController
 
     private var videoReceiver: UsbBulkVideoReceiver? = null
     private var videoRecorder: VideoRecorder? = null
@@ -44,16 +42,18 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    log("USB подключено. Повторное сканирование...")
-                    scanAllDevices()
+                    log("USB подключено. Запуск...")
+                    initCamera()
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    log("USB устройство отключено.")
+                    log("USB отключено.")
+                    videoReceiver?.stop()
+                    videoReceiver = null
                 }
                 ACTION_USB_PERMISSION -> {
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    log("Разрешение получено: $granted")
-                    if (granted) scanAllDevices()
+                    log("Права USB: granted=$granted")
+                    if (granted) initCamera()
                 }
             }
         }
@@ -65,7 +65,6 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
-        uartController = Ft046UartController(this)
 
         val filter = IntentFilter().apply {
             addAction(ACTION_USB_PERMISSION)
@@ -94,101 +93,89 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkPermissions() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            log("Запрос системного разрешения КАМЕРЫ...")
+            log("Запрос разрешения КАМЕРЫ...")
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA_PERMISSION)
             return
         }
-        scanAllDevices()
+        initCamera()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_CAMERA_PERMISSION && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            scanAllDevices()
+            initCamera()
         }
     }
 
-    private fun scanAllDevices() {
+    private fun initCamera() {
         val list = usbManager.deviceList
-        log("Найдено USB устройств: ${list.size}")
+        val dev = list.values.firstOrNull { it.vendorId == 13001 || it.productId == 8196 } ?: list.values.firstOrNull()
 
-        var cameraFound = false
-        var uartFound = false
-
-        for (dev in list.values) {
-            val isCamera = dev.vendorId == 0x32c9 || dev.productId == 0x2004
-            val hexVid = Integer.toHexString(dev.vendorId)
-
-            if (!usbManager.hasPermission(dev)) {
-                log("Запрос прав доступа для VID:0x$hexVid...")
-                val intent = Intent(ACTION_USB_PERMISSION).apply { setPackage(packageName) }
-                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                } else {
-                    PendingIntent.FLAG_UPDATE_CURRENT
-                }
-                val pi = PendingIntent.getBroadcast(this, dev.deviceId, intent, flags)
-                usbManager.requestPermission(dev, pi)
-                return
-            }
-
-            if (isCamera) {
-                cameraFound = true
-                if (videoReceiver == null) {
-                    log("Старт видеопотока FT046 (VID:0x$hexVid)...")
-                    videoReceiver = UsbBulkVideoReceiver(usbManager, dev, ::log) { bitmap ->
-                        runOnUiThread {
-                            binding.cameraView.setImageBitmap(bitmap)
-                            if (isRecording) videoRecorder?.encodeFrame(bitmap)
-                        }
-                    }
-                    videoReceiver?.start()
-                }
-            } else {
-                // Проверяем, является ли устройство адаптером UART
-                val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
-                if (drivers.any { it.device.deviceId == dev.deviceId }) {
-                    uartFound = true
-                    if (!uartController.isConnected()) {
-                        val ok = uartController.connect(dev)
-                        log(if (ok) "Внешний USB-UART адаптер подключен!" else "Ошибка подключения UART")
-                    }
-                }
-            }
+        if (dev == null) {
+            log("Камера FT046 не найдена на шине.")
+            return
         }
 
-        if (list.size == 1 && cameraFound) {
-            log("ВНИМАНИЕ: На шине обнаружена только камера. Внешний адаптер UART не виден!")
-        }
-    }
+        log("Найдена камера: VID:0x${Integer.toHexString(dev.vendorId)}")
 
-    private fun sendCommandToAll(cmd: Int, subCmd: Int, payload: ByteArray) {
-        if (uartController.isConnected()) {
-            val ok = uartController.sendCommand(cmd, subCmd, payload)
-            log("UART: отправка CMD=0x${Integer.toHexString(cmd)} (статус: $ok)")
+        if (usbManager.hasPermission(dev)) {
+            if (videoReceiver == null) {
+                log("Старт драйвера FT046 (видео + встроенный COM-порт)...")
+                videoReceiver = UsbBulkVideoReceiver(usbManager, dev, ::log) { bitmap ->
+                    runOnUiThread {
+                        binding.cameraView.setImageBitmap(bitmap)
+                        if (isRecording) videoRecorder?.encodeFrame(bitmap)
+                    }
+                }
+                videoReceiver?.start()
+            }
         } else {
-            log("ОШИБКА: USB-UART адаптер не подключен!")
-            Toast.makeText(this, "Подключите USB-UART адаптер!", Toast.LENGTH_SHORT).show()
+            log("Запрос прав доступа...")
+            val intent = Intent(ACTION_USB_PERMISSION).apply { setPackage(packageName) }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pi = PendingIntent.getBroadcast(this, dev.deviceId, intent, flags)
+            usbManager.requestPermission(dev, pi)
         }
     }
 
     private fun setupButtons() {
-        // NUC (Затвор) -> CMD=0x0003, SUB=0x00
+        // NUC (Калибровка шторки) -> CMD=0x0003, SUB=0x00
         binding.btnNuc.setOnClickListener {
-            sendCommandToAll(0x0003, 0x00, ByteArray(0))
+            videoReceiver?.sendCommand(0x0003, 0x00, ByteArray(0))
         }
 
-        // Зум
+        // Зум -> CMD=0x0004
         binding.btnZoom.setOnClickListener {
             currentZoom = (currentZoom + 1) % 4
-            sendCommandToAll(0x0004, 0x00, byteArrayOf(currentZoom.toByte()))
+            videoReceiver?.sendCommand(0x0004, 0x00, byteArrayOf(currentZoom.toByte()))
             binding.btnZoom.text = "Zoom: ${1 shl currentZoom}x"
         }
 
-        // Палитра
+        // Палитра -> CMD=0x0002
         binding.btnPalette.setOnClickListener {
             currentPalette = (currentPalette + 1) % 6
-            sendCommandToAll(0x0002, 0x00, byteArrayOf(currentPalette.toByte()))
+            videoReceiver?.sendCommand(0x0002, 0x00, byteArrayOf(currentPalette.toByte()))
+        }
+
+        // Тест связи (Запрос версии ПО камеры) -> CMD=0x0000, SUB=0x00
+        binding.btnPing.setOnClickListener {
+            log("-> Запрос версии ПО камеры...")
+            videoReceiver?.sendCommand(0x0000, 0x00, ByteArray(0))
+        }
+
+        // Свернуть / Развернуть лог
+        binding.btnToggleLog.setOnClickListener {
+            if (binding.logScrollView.visibility == View.VISIBLE) {
+                binding.logScrollView.visibility = View.GONE
+                binding.btnToggleLog.text = "Лог ▼"
+            } else {
+                binding.logScrollView.visibility = View.VISIBLE
+                binding.btnToggleLog.text = "Лог ▲"
+            }
         }
 
         // Копировать лог
@@ -199,7 +186,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Лог скопирован!", Toast.LENGTH_SHORT).show()
         }
 
-        // Запись видео
+        // Запись видео справа по центру
         binding.btnRecord.setOnClickListener {
             if (isRecording) stopRecording() else startRecording()
         }
@@ -229,6 +216,5 @@ class MainActivity : AppCompatActivity() {
         unregisterReceiver(usbReceiver)
         if (isRecording) stopRecording()
         videoReceiver?.stop()
-        uartController.disconnect()
     }
 }
