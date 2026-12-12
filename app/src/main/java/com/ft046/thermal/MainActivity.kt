@@ -144,25 +144,29 @@ class MainActivity : AppCompatActivity() {
     private fun setupButtons() {
         // Кнопка NUC (Калибровка затвора)
         binding.btnNuc.setOnClickListener {
+            log("-> Клик: NUC (Калибровка)")
+            Toast.makeText(this, "NUC калибровка отправлена", Toast.LENGTH_SHORT).show()
             videoReceiver?.triggerShutter()
-            log("-> Отправлен сигнал NUC (калибровка)")
         }
 
         // Кнопка Зум
         binding.btnZoom.setOnClickListener {
             currentZoom = (currentZoom + 1) % 4
-            videoReceiver?.setZoom(currentZoom)
             binding.btnZoom.text = "Zoom: ${1 shl currentZoom}x"
+            log("-> Клик: Зум ${1 shl currentZoom}x")
+            videoReceiver?.setZoom(currentZoom)
         }
 
         // Кнопка Палитра
         binding.btnPalette.setOnClickListener {
             currentPalette = (currentPalette + 1) % 6
+            log("-> Клик: Палитра $currentPalette")
             videoReceiver?.setPalette(currentPalette)
         }
 
         // Кнопка Тест связи
         binding.btnPing.setOnClickListener {
+            log("-> Клик: Запрос версии")
             videoReceiver?.requestVersion()
         }
 
