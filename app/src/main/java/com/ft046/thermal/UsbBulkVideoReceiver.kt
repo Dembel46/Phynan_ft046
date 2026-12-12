@@ -71,9 +71,9 @@ class UsbBulkVideoReceiver(
         onLog("-> Отправлена команда [7E] CMD=0x${Integer.toHexString(cmdId.toInt() and 0xFF)} ($sent B)")
     }
 
-    // Дублирующая отправка классического пакета FT046 (FF 5A)
+    // Дублирующая отправка классического пакета FT046 (FF 5A) с безопасной проверкой null
     fun sendFf5aCommand(cmd: Int, subCmd: Int, payload: ByteArray) {
-        val conn = connection
+        val conn = connection ?: return
         val ep = cmdEp ?: return
 
         val packet = ByteArray(10 + payload.size + 2)
@@ -108,10 +108,8 @@ class UsbBulkVideoReceiver(
 
     // Комплексная отправка (активация сенсора и затвора)
     fun triggerShutter() {
-        // 1. Отправляем в протоколе 7E (команда NUC / активация потока)
         send7eCommand(0x01.toByte(), byteArrayOf(0x01))
         send7eCommand(0x03.toByte(), byteArrayOf(0x00))
-        // 2. Отправляем в протоколе FF 5A
         sendFf5aCommand(0x0003, 0x00, ByteArray(0))
         sendFf5aCommand(0x0001, 0x01, byteArrayOf(0x01))
     }
@@ -143,7 +141,6 @@ class UsbBulkVideoReceiver(
                 conn.claimInterface(uif, true)
                 for (e in 0 until uif.endpointCount) {
                     val ep = uif.getEndpoint(e)
-                    // Используем Порт 2: EP 0x04 (OUT) и EP 0x86 (IN)
                     if (ep.direction == UsbConstants.USB_DIR_OUT && (ep.address == 0x04 || cmdEp == null)) {
                         cmdEp = ep
                     } else if (ep.direction == UsbConstants.USB_DIR_IN && (ep.address == 0x86.toByte().toInt() || respEp == null)) {
@@ -165,7 +162,6 @@ class UsbBulkVideoReceiver(
                     val r = conn.bulkTransfer(ep, inBuf, inBuf.size, 100)
                     if (r >= 8) {
                         for (i in 0 until r - 7) {
-                            // Парсинг пакета температуры матрицы: 7E 04 05 [T_low] [T_high] ...
                             if (inBuf[i] == 0x7E.toByte() && inBuf[i + 1] == 0x04.toByte() && inBuf[i + 2] == 0x05.toByte()) {
                                 val tLow = inBuf[i + 3].toInt() and 0xFF
                                 val tHigh = inBuf[i + 4].toInt() and 0xFF
@@ -173,7 +169,7 @@ class UsbBulkVideoReceiver(
                                 val tempC = rawTemp / 100.0
 
                                 val now = System.currentTimeMillis()
-                                if (now - lastTempLogTime > 2500) { // Логируем температуру раз в 2.5 сек
+                                if (now - lastTempLogTime > 2500) {
                                     lastTempLogTime = now
                                     onLog("🔥 Температура сенсора FT046: %.2f °C".format(tempC))
                                 }
@@ -196,7 +192,7 @@ class UsbBulkVideoReceiver(
         connection = conn
         onLog("Связь с ядром FT046 установлена.")
 
-        // 1. Активируем командный порт (начнет идти телеметрия)
+        // 1. Активируем командный порт
         setupCdcPorts(conn)
 
         // 2. Настраиваем видеоинтерфейсы UVC
@@ -227,7 +223,7 @@ class UsbBulkVideoReceiver(
         ctrlInterface?.let { conn.claimInterface(it, true) }
         conn.claimInterface(streamInterface, true)
 
-        // 3. Выполняем согласование UVC Commit
+        // 3. Согласование UVC Commit
         val probe = ByteArray(34)
         var pLen = conn.controlTransfer(0xA1, 0x81, 0x0100, streamInterface.id, probe, probe.size, 1000)
         if (pLen <= 0) {
@@ -240,8 +236,8 @@ class UsbBulkVideoReceiver(
             onLog("UVC Commit зафиксирован.")
         }
 
-        // Автоматически отправляем стартовую команду калибровки для взвода сенсора
-        Thread.sleep(150)
+        // Автоматически отправляем стартовую команду калибровки
+        try { Thread.sleep(150) } catch (_: Exception) {}
         triggerShutter()
 
         val packet = ByteArray(32768)
@@ -316,6 +312,7 @@ class UsbBulkVideoReceiver(
             conn.releaseInterface(streamInterface)
             conn.close()
         } catch (_: Exception) {}
+        connection = null
         onLog("Поток закрыт.")
     }
 }
