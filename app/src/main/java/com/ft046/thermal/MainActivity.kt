@@ -1,5 +1,5 @@
 package com.ft046.thermal
-import android.view.View
+
 import android.Manifest
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -13,6 +13,7 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -86,7 +87,7 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             binding.tvStatus.append("$msg\n")
             binding.logScrollView.post {
-                binding.logScrollView.fullScroll(android.view.View.FOCUS_DOWN)
+                binding.logScrollView.fullScroll(View.FOCUS_DOWN)
             }
         }
     }
@@ -141,25 +142,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupButtons() {
-        // Калибровка шторки NUC: FF 5A 00 03 00 00 00 00 00 00 F4 57
+        // Кнопка NUC (Калибровка затвора)
         binding.btnNuc.setOnClickListener {
             videoReceiver?.triggerShutter()
+            log("-> Отправлен сигнал NUC (калибровка)")
         }
 
-        // Зум
+        // Кнопка Зум
         binding.btnZoom.setOnClickListener {
             currentZoom = (currentZoom + 1) % 4
             videoReceiver?.setZoom(currentZoom)
             binding.btnZoom.text = "Zoom: ${1 shl currentZoom}x"
         }
 
-        // Палитра
+        // Кнопка Палитра
         binding.btnPalette.setOnClickListener {
             currentPalette = (currentPalette + 1) % 6
             videoReceiver?.setPalette(currentPalette)
         }
 
-        // Запрос версии ПО: FF 5A 00 00 00 00 00 00 00 00 C7 57
+        // Кнопка Тест связи
         binding.btnPing.setOnClickListener {
             videoReceiver?.requestVersion()
         }
@@ -183,7 +185,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Лог скопирован!", Toast.LENGTH_SHORT).show()
         }
 
-        // Запись видео
+        // Запись видео справа по центру
         binding.btnRecord.setOnClickListener {
             if (isRecording) stopRecording() else startRecording()
         }
