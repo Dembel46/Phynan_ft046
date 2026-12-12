@@ -2,7 +2,6 @@ package com.ft046.thermal
 
 import android.graphics.Bitmap
 import android.hardware.usb.*
-import java.nio.ByteBuffer
 
 class UsbBulkVideoReceiver(
     private val usbManager: UsbManager,
@@ -17,11 +16,9 @@ class UsbBulkVideoReceiver(
 
     private var connection: UsbDeviceConnection? = null
 
-    // Порт 1 (Intf 1): EP 0x02 OUT, EP 0x82 IN
     private var cmdEp1: UsbEndpoint? = null
     private var respEp1: UsbEndpoint? = null
 
-    // Порт 2 (Intf 6): EP 0x04 OUT, EP 0x86 IN
     private var cmdEp2: UsbEndpoint? = null
     private var respEp2: UsbEndpoint? = null
 
@@ -32,7 +29,7 @@ class UsbBulkVideoReceiver(
     fun start() {
         if (isRunning) return
         isRunning = true
-        videoThread = Thread({ runVideoLoop() }, "FT046-VideoAsync").apply { start() }
+        videoThread = Thread({ runVideoLoop() }, "FT046-VideoStream").apply { start() }
     }
 
     fun stop() {
@@ -43,69 +40,49 @@ class UsbBulkVideoReceiver(
         cdcReadThread = null
     }
 
-    fun sendFt046Command(rawPacket: ByteArray, desc: String) {
+    // --- ОТПРАВКА КОМАНД В ПРОТОКОЛЕ 0x7E (АКТИВНЫЙ КАНАЛ) ---
+    fun send7eCommand(cmdId: Byte, subCmd: Byte) {
         val conn = connection ?: return
+
+        // 7E [Len] [Cmd] [SubCmd] [XOR] 00 7E
+        val len = 0x02.toByte()
+        val xor = (len.toInt() xor cmdId.toInt() xor subCmd.toInt()) and 0xFF
+        val packet = byteArrayOf(
+            0x7E.toByte(), len, cmdId, subCmd, xor.toByte(), 0x00.toByte(), 0x7E.toByte()
+        )
+
         var sent1 = -1
         var sent2 = -1
+        cmdEp1?.let { sent1 = conn.bulkTransfer(it, packet, packet.size, 500) }
+        cmdEp2?.let { sent2 = conn.bulkTransfer(it, packet, packet.size, 500) }
 
-        cmdEp1?.let { ep -> sent1 = conn.bulkTransfer(ep, rawPacket, rawPacket.size, 500) }
-        cmdEp2?.let { ep -> sent2 = conn.bulkTransfer(ep, rawPacket, rawPacket.size, 500) }
-
-        onLog("-> $desc (EP 0x02: $sent1 B, EP 0x04: $sent2 B)")
+        onLog("-> [7E] CMD 0x${Integer.toHexString(cmdId.toInt() and 0xFF)} (EP2: $sent1 B, EP4: $sent2 B)")
     }
 
+    // Калибровка затвора: отправляем в обоих форматах (7E и FF 5A)
     fun triggerShutter() {
-        val packet = byteArrayOf(
+        // Формат 7E: CMD 0x01, SUB 0x01
+        send7eCommand(0x01.toByte(), 0x01.toByte())
+
+        // Заводской формат FF 5A: Shutter Calibration
+        val ff5a = byteArrayOf(
             0xFF.toByte(), 0x5A.toByte(), 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF4.toByte(), 0x57
         )
-        sendFt046Command(packet, "Калибровка затвора (NUC)")
-    }
-
-    fun requestVersion() {
-        val packet = byteArrayOf(
-            0xFF.toByte(), 0x5A.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC7.toByte(), 0x57
-        )
-        sendFt046Command(packet, "Запрос версии ПО камеры")
-    }
-
-    fun setPalette(paletteId: Int) {
-        val packet = buildPacket(0x0002, 0x00, byteArrayOf(paletteId.toByte()))
-        sendFt046Command(packet, "Палитра ID $paletteId")
+        val conn = connection ?: return
+        cmdEp1?.let { conn.bulkTransfer(it, ff5a, ff5a.size, 500) }
+        cmdEp2?.let { conn.bulkTransfer(it, ff5a, ff5a.size, 500) }
     }
 
     fun setZoom(level: Int) {
-        val packet = buildPacket(0x0004, 0x00, byteArrayOf(level.toByte()))
-        sendFt046Command(packet, "Зум ${1 shl level}x")
+        send7eCommand(0x04.toByte(), level.toByte())
     }
 
-    private fun buildPacket(cmd: Int, subCmd: Int, payload: ByteArray): ByteArray {
-        val packet = ByteArray(10 + payload.size + 2)
-        packet[0] = 0xFF.toByte()
-        packet[1] = 0x5A.toByte()
-        packet[2] = 0x00.toByte()
+    fun setPalette(id: Int) {
+        send7eCommand(0x02.toByte(), id.toByte())
+    }
 
-        packet[3] = (cmd and 0xFF).toByte()
-        packet[4] = ((cmd shr 8) and 0xFF).toByte()
-        packet[5] = (subCmd and 0xFF).toByte()
-
-        val len = payload.size
-        packet[6] = (len and 0xFF).toByte()
-        packet[7] = ((len shr 8) and 0xFF).toByte()
-        packet[8] = ((len shr 16) and 0xFF).toByte()
-        packet[9] = ((len shr 24) and 0xFF).toByte()
-
-        if (len > 0) System.arraycopy(payload, 0, packet, 10, len)
-
-        var crc = 0xFFFF
-        for (i in 0 until 10 + len) {
-            crc = crc xor (packet[i].toInt() and 0xFF)
-            for (j in 0 until 8) {
-                crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0xA001 else crc ushr 1
-            }
-        }
-        packet[10 + len] = (crc and 0xFF).toByte()
-        packet[10 + len + 1] = ((crc shr 8) and 0xFF).toByte()
-        return packet
+    fun requestVersion() {
+        send7eCommand(0x00.toByte(), 0x00.toByte())
     }
 
     private fun formatBytes(buf: ByteArray, len: Int): String {
@@ -156,7 +133,7 @@ class UsbBulkVideoReceiver(
                 var hadData = false
 
                 respEp1?.let { ep ->
-                    val r = conn.bulkTransfer(ep, inBuf, inBuf.size, 30)
+                    val r = conn.bulkTransfer(ep, inBuf, inBuf.size, 20)
                     if (r > 0) {
                         hadData = true
                         onLog("<- Ответ [Порт 1]: ${formatBytes(inBuf, r)}")
@@ -164,7 +141,7 @@ class UsbBulkVideoReceiver(
                 }
 
                 respEp2?.let { ep ->
-                    val r = conn.bulkTransfer(ep, inBuf, inBuf.size, 30)
+                    val r = conn.bulkTransfer(ep, inBuf, inBuf.size, 20)
                     if (r >= 8) {
                         hadData = true
                         for (i in 0 until r - 7) {
@@ -175,7 +152,7 @@ class UsbBulkVideoReceiver(
                                 val tempC = rawTemp / 100.0
 
                                 val now = System.currentTimeMillis()
-                                if (now - lastTempLog > 3000) {
+                                if (now - lastTempLog > 2500) {
                                     lastTempLog = now
                                     onLog("🔥 Температура сенсора FT046: %.2f °C".format(tempC))
                                 }
@@ -186,7 +163,7 @@ class UsbBulkVideoReceiver(
                 }
 
                 if (!hadData) {
-                    try { Thread.sleep(20) } catch (_: Exception) {}
+                    try { Thread.sleep(15) } catch (_: Exception) {}
                 }
             }
         }, "FT046-Telemetry").apply { start() }
@@ -229,12 +206,7 @@ class UsbBulkVideoReceiver(
             return
         }
 
-        ctrlInterface?.let {
-            if (conn.claimInterface(it, true)) {
-                // Активация Video Control (сигнал включения сенсора хостом)
-                conn.controlTransfer(0x21, 0x01, 0x0100, it.id, byteArrayOf(0x01), 1, 500)
-            }
-        }
+        ctrlInterface?.let { conn.claimInterface(it, true) }
         conn.claimInterface(streamInterface, true)
 
         // 3. Согласование параметров UVC Probe/Commit (34 байта)
@@ -247,20 +219,13 @@ class UsbBulkVideoReceiver(
             onLog("UVC Commit зафиксирован (код: $r4)")
         }
 
+        // Взвод сенсора
         try { Thread.sleep(150) } catch (_: Exception) {}
         triggerShutter()
 
-        // 4. АСИНХРОННЫЙ ПРИЕМ ЧЕРЕЗ ПУЛ UsbRequest (решает проблему таймаута ядра)
-        val bufferSize = 65536
-        val poolSize = 4
-        val requests = Array(poolSize) { UsbRequest() }
-        val byteBuffers = Array(poolSize) { ByteBuffer.allocate(bufferSize) }
-
-        for (i in 0 until poolSize) {
-            requests[i].initialize(conn, videoEndpoint)
-            requests[i].queue(byteBuffers[i], bufferSize)
-        }
-
+        // Потоковый буфер вычитки (8 пакетов по 512 байт = 4096 байт)
+        val packetSize = 4096
+        val packet = ByteArray(packetSize)
         val rawFrameBuffer = ByteArray(yuvFrameSize)
         var frameBufferIndex = 0
 
@@ -270,80 +235,59 @@ class UsbBulkVideoReceiver(
         var totalBytesRead = 0L
         var framesCount = 0L
 
-        onLog("Запущена асинхронная очередь UsbRequest (4x64 КБ)...")
+        onLog("Запущен потоковый прием YUV422 (блоки 4 КБ)...")
 
         while (isRunning) {
-            // Ожидание готовности пакета из очереди без сброса по таймауту
-            val completedRequest = conn.requestWait()
+            // Быстрая вычитка без тяжелых буферов, вызывающих ошибку в ядре
+            val read = conn.bulkTransfer(videoEndpoint, packet, packet.size, 100)
 
-            if (completedRequest != null) {
-                // Находим буфер, в который пришли данные
-                for (i in 0 until poolSize) {
-                    if (requests[i] == completedRequest) {
-                        val buf = byteBuffers[i]
-                        val bytesReceived = buf.position()
+            if (read > 0) {
+                totalBytesRead += read
+                if (totalBytesRead == read.toLong()) {
+                    onLog("🎉 ПОТОК ПОШЕЛ! Принято: $read B")
+                }
 
-                        if (bytesReceived > 0) {
-                            totalBytesRead += bytesReceived
-                            if (totalBytesRead == bytesReceived.toLong()) {
-                                onLog("🎉 ПОТОК ПОШЕЛ! Принято: $bytesReceived B")
-                            }
+                var offset = 0
+                var payloadLen = read
 
-                            val array = buf.array()
-                            var offset = 0
-                            var payloadLen = bytesReceived
+                // Отсекаем UVC Header
+                if (read >= 12 && packet[0] == 0x0C.toByte()) {
+                    offset = 12
+                    payloadLen -= 12
+                } else if (read >= 2 && packet[0] == 0x02.toByte()) {
+                    offset = 2
+                    payloadLen -= 2
+                }
 
-                            // Отсекаем UVC Header
-                            if (bytesReceived >= 12 && array[0] == 0x0C.toByte()) {
-                                offset = 12
-                                payloadLen -= 12
-                            } else if (bytesReceived >= 2 && array[0] == 0x02.toByte()) {
-                                offset = 2
-                                payloadLen -= 2
-                            }
+                val spaceLeft = yuvFrameSize - frameBufferIndex
+                val toCopy = minOf(payloadLen, spaceLeft)
 
-                            val spaceLeft = yuvFrameSize - frameBufferIndex
-                            val toCopy = minOf(payloadLen, spaceLeft)
+                System.arraycopy(packet, offset, rawFrameBuffer, frameBufferIndex, toCopy)
+                frameBufferIndex += toCopy
 
-                            System.arraycopy(array, offset, rawFrameBuffer, frameBufferIndex, toCopy)
-                            frameBufferIndex += toCopy
-
-                            // Полный кадр собран
-                            if (frameBufferIndex >= yuvFrameSize) {
-                                framesCount++
-                                if (framesCount % 30L == 0L) {
-                                    onLog("YUV422: $framesCount кадров (50 FPS)")
-                                }
-
-                                // Конвертация YUYV в ARGB
-                                var p = 0
-                                for (px in 0 until width * height) {
-                                    val y = rawFrameBuffer[p].toInt() and 0xFF
-                                    pixelArray[px] = (0xFF shl 24) or (y shl 16) or (y shl 8) or y
-                                    p += 2
-                                }
-
-                                bitmap.setPixels(pixelArray, 0, width, 0, 0, width, height)
-                                onFrameReady(bitmap)
-
-                                frameBufferIndex = 0
-                            }
-                        }
-
-                        // Возвращаем буфер обратно в очередь для следующего пакета
-                        buf.clear()
-                        requests[i].queue(buf, bufferSize)
-                        break
+                // Когда собрался полный кадр 640x512 (655360 байт)
+                if (frameBufferIndex >= yuvFrameSize) {
+                    framesCount++
+                    if (framesCount % 30L == 0L) {
+                        onLog("YUV422: $framesCount кадров (50 FPS)")
                     }
+
+                    // Конвертация YUYV (YUV422) в ARGB
+                    var p = 0
+                    for (px in 0 until width * height) {
+                        val y = rawFrameBuffer[p].toInt() and 0xFF
+                        pixelArray[px] = (0xFF shl 24) or (y shl 16) or (y shl 8) or y
+                        p += 2
+                    }
+
+                    bitmap.setPixels(pixelArray, 0, width, 0, 0, width, height)
+                    onFrameReady(bitmap)
+
+                    frameBufferIndex = 0
                 }
             } else {
-                // Если поток пуст, делаем короткую паузу
-                try { Thread.sleep(5) } catch (_: Exception) {}
+                try { Thread.sleep(2) } catch (_: Exception) {}
             }
-        }
-
-        for (i in 0 until poolSize) {
-            requests[i].close()
         }
 
         try {
