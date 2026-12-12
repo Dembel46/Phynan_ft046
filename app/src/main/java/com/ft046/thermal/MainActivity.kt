@@ -141,29 +141,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupButtons() {
-        // Кнопка NUC (Калибровка затвора и старт матрицы)
+        // Калибровка шторки NUC: FF 5A 00 03 00 00 00 00 00 00 F4 57
         binding.btnNuc.setOnClickListener {
             videoReceiver?.triggerShutter()
-            log("-> Отправлена команда NUC (калибровка)")
         }
 
-        // Кнопка Зум (1x -> 2x -> 4x -> 1x)
+        // Зум
         binding.btnZoom.setOnClickListener {
             currentZoom = (currentZoom + 1) % 4
             videoReceiver?.setZoom(currentZoom)
             binding.btnZoom.text = "Zoom: ${1 shl currentZoom}x"
         }
 
-        // Кнопка Палитра
+        // Палитра
         binding.btnPalette.setOnClickListener {
             currentPalette = (currentPalette + 1) % 6
             videoReceiver?.setPalette(currentPalette)
         }
 
-        // Тест связи (отправка пинга в протоколе 7E)
+        // Запрос версии ПО: FF 5A 00 00 00 00 00 00 00 00 C7 57
         binding.btnPing.setOnClickListener {
-            videoReceiver?.send7eCommand(0x00.toByte(), byteArrayOf(0x01))
-            log("-> Пинг отправлен в порт 2")
+            videoReceiver?.requestVersion()
         }
 
         // Свернуть / Развернуть лог
@@ -185,7 +183,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Лог скопирован!", Toast.LENGTH_SHORT).show()
         }
 
-        // Запись видео справа по центру
+        // Запись видео
         binding.btnRecord.setOnClickListener {
             if (isRecording) stopRecording() else startRecording()
         }
