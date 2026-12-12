@@ -18,13 +18,9 @@ class UsbBulkVideoReceiver(
 
     private var connection: UsbDeviceConnection? = null
 
-    // Выходные эндпоинты для отправки команд (EP 0x02 и EP 0x04)
-    private var cmdEp1: UsbEndpoint? = null
-    private var cmdEp2: UsbEndpoint? = null
-
-    // Входные эндпоинты для чтения ответов камеры (EP 0x82 и EP 0x86)
-    private var respEp1: UsbEndpoint? = null
-    private var respEp2: UsbEndpoint? = null
+    // Порт 2 (EP 0x04) — подтвержденный рабочий канал управления
+    private var cmdEp: UsbEndpoint? = null
+    private var respEp: UsbEndpoint? = null
 
     val width = 640
     val height = 512
@@ -43,13 +39,42 @@ class UsbBulkVideoReceiver(
         cdcReadThread = null
     }
 
-    // --- ОТПРАВКА КОМАНДЫ ВО ВСЕ ВСТРОЕННЫЕ COM-ПОРТЫ КАМЕРЫ ---
-    fun sendCommand(cmd: Int, subCmd: Int, payload: ByteArray) {
+    // --- ОТПРАВКА КОМАНД В ПРОТОКОЛЕ 7E (ПОДТВЕРЖДЕННЫЙ ПОРТ 2) ---
+    fun send7eCommand(cmdId: Byte, payload: ByteArray) {
         val conn = connection
-        if (conn == null) {
-            onLog("Ошибка: устройство не открыто")
+        val ep = cmdEp
+        if (conn == null || ep == null) {
+            onLog("Ошибка: порт управления еще не готов")
             return
         }
+
+        // Структура: 7E [Len] [Cmd] [Payload...] [XOR Checksum] 00 7E
+        val len = (payload.size + 2).toByte()
+        var xorSum = len.toInt() xor cmdId.toInt()
+        for (b in payload) {
+            xorSum = xorSum xor b.toInt()
+        }
+
+        val packet = ByteArray(1 + 1 + 1 + payload.size + 1 + 1 + 1)
+        var idx = 0
+        packet[idx++] = 0x7E.toByte() // Start
+        packet[idx++] = len           // Len
+        packet[idx++] = cmdId         // Cmd
+        for (b in payload) {
+            packet[idx++] = b
+        }
+        packet[idx++] = (xorSum and 0xFF).toByte() // Checksum
+        packet[idx++] = 0x00.toByte()
+        packet[idx++] = 0x7E.toByte() // End
+
+        val sent = conn.bulkTransfer(ep, packet, packet.size, 500)
+        onLog("-> Отправлена команда [7E] CMD=0x${Integer.toHexString(cmdId.toInt() and 0xFF)} ($sent B)")
+    }
+
+    // Дублирующая отправка классического пакета FT046 (FF 5A)
+    fun sendFf5aCommand(cmd: Int, subCmd: Int, payload: ByteArray) {
+        val conn = connection
+        val ep = cmdEp ?: return
 
         val packet = ByteArray(10 + payload.size + 2)
         packet[0] = 0xFF.toByte()
@@ -66,108 +91,100 @@ class UsbBulkVideoReceiver(
         packet[8] = ((len shr 16) and 0xFF).toByte()
         packet[9] = ((len shr 24) and 0xFF).toByte()
 
-        if (len > 0) {
-            System.arraycopy(payload, 0, packet, 10, len)
-        }
+        if (len > 0) System.arraycopy(payload, 0, packet, 10, len)
 
-        val crc = crc16Modbus(packet, 10 + len)
-        val crcOffset = 10 + len
-        packet[crcOffset] = (crc and 0xFF).toByte()
-        packet[crcOffset + 1] = ((crc shr 8) and 0xFF).toByte()
-
-        var sentAny = false
-        cmdEp1?.let { ep ->
-            val res = conn.bulkTransfer(ep, packet, packet.size, 500)
-            if (res > 0) sentAny = true
-        }
-        cmdEp2?.let { ep ->
-            val res = conn.bulkTransfer(ep, packet, packet.size, 500)
-            if (res > 0) sentAny = true
-        }
-
-        if (sentAny) {
-            onLog("-> CMD 0x${Integer.toHexString(cmd)} отправлена во встроенный COM-порт!")
-        } else {
-            onLog("-> Ошибка отправки CMD 0x${Integer.toHexString(cmd)}")
-        }
-    }
-
-    private fun crc16Modbus(data: ByteArray, length: Int): Int {
         var crc = 0xFFFF
-        for (i in 0 until length) {
-            crc = crc xor (data[i].toInt() and 0xFF)
+        for (i in 0 until 10 + len) {
+            crc = crc xor (packet[i].toInt() and 0xFF)
             for (j in 0 until 8) {
                 crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0xA001 else crc ushr 1
             }
         }
-        return crc
+        packet[10 + len] = (crc and 0xFF).toByte()
+        packet[10 + len + 1] = ((crc shr 8) and 0xFF).toByte()
+
+        conn.bulkTransfer(ep, packet, packet.size, 500)
+    }
+
+    // Комплексная отправка (активация сенсора и затвора)
+    fun triggerShutter() {
+        // 1. Отправляем в протоколе 7E (команда NUC / активация потока)
+        send7eCommand(0x01.toByte(), byteArrayOf(0x01))
+        send7eCommand(0x03.toByte(), byteArrayOf(0x00))
+        // 2. Отправляем в протоколе FF 5A
+        sendFf5aCommand(0x0003, 0x00, ByteArray(0))
+        sendFf5aCommand(0x0001, 0x01, byteArrayOf(0x01))
+    }
+
+    fun setZoom(level: Int) {
+        send7eCommand(0x04.toByte(), byteArrayOf(level.toByte()))
+        sendFf5aCommand(0x0004, 0x00, byteArrayOf(level.toByte()))
+    }
+
+    fun setPalette(id: Int) {
+        send7eCommand(0x02.toByte(), byteArrayOf(id.toByte()))
+        sendFf5aCommand(0x0002, 0x00, byteArrayOf(id.toByte()))
     }
 
     private fun setupCdcPorts(conn: UsbDeviceConnection) {
-        // Настройка линии 115200 8N1 и DTR/RTS
         val lineCoding = byteArrayOf(
-            0x00.toByte(), 0xC2.toByte(), 0x01.toByte(), 0x00.toByte(),
+            0x00.toByte(), 0xC2.toByte(), 0x01.toByte(), 0x00.toByte(), // 115200
             0x00.toByte(), 0x00.toByte(), 0x08.toByte()
         )
 
         for (i in 0 until device.interfaceCount) {
             val uif = device.getInterface(i)
-            // Инициализация управляющих интерфейсов CDC
             if (uif.interfaceClass == 2) {
                 conn.claimInterface(uif, true)
                 conn.controlTransfer(0x21, 0x20, 0, uif.id, lineCoding, lineCoding.size, 1000)
-                val dtrRes = conn.controlTransfer(0x21, 0x22, 0x0003, uif.id, null, 0, 1000)
-                onLog("Встроенный COM-порт #${uif.id}: DTR/RTS = $dtrRes")
+                conn.controlTransfer(0x21, 0x22, 0x0003, uif.id, null, 0, 1000)
             }
-
-            // Поиск точек передачи и приема данных CDC
             if (uif.interfaceClass == 10) {
                 conn.claimInterface(uif, true)
                 for (e in 0 until uif.endpointCount) {
                     val ep = uif.getEndpoint(e)
-                    if (ep.direction == UsbConstants.USB_DIR_OUT) {
-                        if (cmdEp1 == null) cmdEp1 = ep else if (cmdEp2 == null) cmdEp2 = ep
-                    } else if (ep.direction == UsbConstants.USB_DIR_IN) {
-                        if (respEp1 == null) respEp1 = ep else if (respEp2 == null) respEp2 = ep
+                    // Используем Порт 2: EP 0x04 (OUT) и EP 0x86 (IN)
+                    if (ep.direction == UsbConstants.USB_DIR_OUT && (ep.address == 0x04 || cmdEp == null)) {
+                        cmdEp = ep
+                    } else if (ep.direction == UsbConstants.USB_DIR_IN && (ep.address == 0x86.toByte().toInt() || respEp == null)) {
+                        respEp = ep
                     }
                 }
             }
         }
 
-        onLog("Каналы команд готовы: EP 0x${Integer.toHexString(cmdEp1?.address ?: 0)}, EP 0x${Integer.toHexString(cmdEp2?.address ?: 0)}")
+        onLog("Командный порт готов: EP 0x${Integer.toHexString(cmdEp?.address ?: 0)}")
 
-        // Запуск фонового потока чтения ответов камеры
+        // Запуск фонового парсера телеметрии и температуры
         cdcReadThread = Thread({
             val inBuf = ByteArray(512)
-            while (isRunning) {
-                var received = false
-                respEp1?.let { ep ->
-                    val r = conn.bulkTransfer(ep, inBuf, inBuf.size, 100)
-                    if (r > 0) {
-                        received = true
-                        onLog("<- Ответ камеры [порт 1]: ${formatBytes(inBuf, r)}")
-                    }
-                }
-                respEp2?.let { ep ->
-                    val r = conn.bulkTransfer(ep, inBuf, inBuf.size, 100)
-                    if (r > 0) {
-                        received = true
-                        onLog("<- Ответ камеры [порт 2]: ${formatBytes(inBuf, r)}")
-                    }
-                }
-                if (!received) {
-                    try { Thread.sleep(50) } catch (_: Exception) {}
-                }
-            }
-        }, "FT046-CdcReader").apply { start() }
-    }
+            var lastTempLogTime = 0L
 
-    private fun formatBytes(buf: ByteArray, len: Int): String {
-        val sb = StringBuilder()
-        for (i in 0 until minOf(len, 16)) {
-            sb.append(String.format("%02X ", buf[i]))
-        }
-        return sb.toString().trim()
+            while (isRunning) {
+                respEp?.let { ep ->
+                    val r = conn.bulkTransfer(ep, inBuf, inBuf.size, 100)
+                    if (r >= 8) {
+                        for (i in 0 until r - 7) {
+                            // Парсинг пакета температуры матрицы: 7E 04 05 [T_low] [T_high] ...
+                            if (inBuf[i] == 0x7E.toByte() && inBuf[i + 1] == 0x04.toByte() && inBuf[i + 2] == 0x05.toByte()) {
+                                val tLow = inBuf[i + 3].toInt() and 0xFF
+                                val tHigh = inBuf[i + 4].toInt() and 0xFF
+                                val rawTemp = (tHigh shl 8) or tLow
+                                val tempC = rawTemp / 100.0
+
+                                val now = System.currentTimeMillis()
+                                if (now - lastTempLogTime > 2500) { // Логируем температуру раз в 2.5 сек
+                                    lastTempLogTime = now
+                                    onLog("🔥 Температура сенсора FT046: %.2f °C".format(tempC))
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+                try { Thread.sleep(20) } catch (_: Exception) {}
+            }
+        }, "FT046-Telemetry").apply { start() }
     }
 
     private fun runVideoLoop() {
@@ -177,12 +194,12 @@ class UsbBulkVideoReceiver(
             return
         }
         connection = conn
-        onLog("Связь с USB ядром установлена.")
+        onLog("Связь с ядром FT046 установлена.")
 
-        // 1. Активируем встроенные COM-порты
+        // 1. Активируем командный порт (начнет идти телеметрия)
         setupCdcPorts(conn)
 
-        // 2. Настраиваем видеопоток UVC (Интерфейс #2 и #3)
+        // 2. Настраиваем видеоинтерфейсы UVC
         var ctrlInterface: UsbInterface? = null
         var streamInterface: UsbInterface? = null
         var videoEndpoint: UsbEndpoint? = null
@@ -209,9 +226,8 @@ class UsbBulkVideoReceiver(
 
         ctrlInterface?.let { conn.claimInterface(it, true) }
         conn.claimInterface(streamInterface, true)
-        onLog("Интерфейсы UVC #2 и #3 захвачены.")
 
-        // Согласование параметров UVC
+        // 3. Выполняем согласование UVC Commit
         val probe = ByteArray(34)
         var pLen = conn.controlTransfer(0xA1, 0x81, 0x0100, streamInterface.id, probe, probe.size, 1000)
         if (pLen <= 0) {
@@ -219,15 +235,14 @@ class UsbBulkVideoReceiver(
         }
 
         if (pLen > 0) {
-            onLog("UVC Probe принят ($pLen B). Формат: ${probe[2]}, Кадр: ${probe[3]}")
             conn.controlTransfer(0x21, 0x01, 0x0100, streamInterface.id, probe, pLen, 1000)
-            val commit = conn.controlTransfer(0x21, 0x01, 0x0200, streamInterface.id, probe, pLen, 1000)
-            onLog("UVC Commit зафиксирован (код: $commit)")
-        } else {
-            onLog("UVC Probe пропущен ($pLen). Прямое чтение...")
+            conn.controlTransfer(0x21, 0x01, 0x0200, streamInterface.id, probe, pLen, 1000)
+            onLog("UVC Commit зафиксирован.")
         }
 
-        // ВНИМАНИЕ: вызов setInterface() здесь НЕ вызывается, чтобы не заглушить поток!
+        // Автоматически отправляем стартовую команду калибровки для взвода сенсора
+        Thread.sleep(150)
+        triggerShutter()
 
         val packet = ByteArray(32768)
         val frameStream = ByteArrayOutputStream(128 * 1024)
@@ -235,7 +250,7 @@ class UsbBulkVideoReceiver(
         var framesCount = 0L
         var inJpeg = false
 
-        onLog("Чтение потока из EP 0x${Integer.toHexString(videoEndpoint.address)}...")
+        onLog("Ожидание видеотрансляции с EP 0x84...")
 
         while (isRunning) {
             val read = conn.bulkTransfer(videoEndpoint, packet, packet.size, 1000)
@@ -243,7 +258,7 @@ class UsbBulkVideoReceiver(
             if (read > 0) {
                 totalBytesRead += read
                 if (totalBytesRead == read.toLong()) {
-                    onLog("УСПЕХ! Первые видеоданные: $read B")
+                    onLog("🎉 УСПЕХ! Первые видеоданные: $read B")
                 }
 
                 var offset = 0
@@ -257,7 +272,7 @@ class UsbBulkVideoReceiver(
                     val b1 = packet[i].toInt() and 0xFF
                     val b2 = packet[i + 1].toInt() and 0xFF
 
-                    // Start of Image (FF D8)
+                    // JPEG Start of Image (FF D8)
                     if (b1 == 0xFF && b2 == 0xD8) {
                         frameStream.reset()
                         frameStream.write(0xFF)
@@ -266,7 +281,7 @@ class UsbBulkVideoReceiver(
                         continue
                     }
 
-                    // End of Image (FF D9)
+                    // JPEG End of Image (FF D9)
                     if (inJpeg && b1 == 0xFF && b2 == 0xD9) {
                         frameStream.write(0xFF)
                         frameStream.write(0xD9)
