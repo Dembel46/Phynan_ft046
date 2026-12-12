@@ -1,5 +1,5 @@
 package com.ft046.thermal
-import android.view.View
+
 import android.Manifest
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -116,11 +116,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        log("Найдена камера: VID:0x${Integer.toHexString(dev.vendorId)}")
-
         if (usbManager.hasPermission(dev)) {
             if (videoReceiver == null) {
-                log("Старт драйвера FT046 (видео + встроенный COM-порт)...")
+                log("Старт драйвера FT046...")
                 videoReceiver = UsbBulkVideoReceiver(usbManager, dev, ::log) { bitmap ->
                     runOnUiThread {
                         binding.cameraView.setImageBitmap(bitmap)
@@ -143,28 +141,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupButtons() {
-        // NUC (Калибровка шторки) -> CMD=0x0003, SUB=0x00
+        // Кнопка NUC (Калибровка затвора и старт матрицы)
         binding.btnNuc.setOnClickListener {
-            videoReceiver?.sendCommand(0x0003, 0x00, ByteArray(0))
+            videoReceiver?.triggerShutter()
+            log("-> Отправлена команда NUC (калибровка)")
         }
 
-        // Зум -> CMD=0x0004
+        // Кнопка Зум (1x -> 2x -> 4x -> 1x)
         binding.btnZoom.setOnClickListener {
             currentZoom = (currentZoom + 1) % 4
-            videoReceiver?.sendCommand(0x0004, 0x00, byteArrayOf(currentZoom.toByte()))
+            videoReceiver?.setZoom(currentZoom)
             binding.btnZoom.text = "Zoom: ${1 shl currentZoom}x"
         }
 
-        // Палитра -> CMD=0x0002
+        // Кнопка Палитра
         binding.btnPalette.setOnClickListener {
             currentPalette = (currentPalette + 1) % 6
-            videoReceiver?.sendCommand(0x0002, 0x00, byteArrayOf(currentPalette.toByte()))
+            videoReceiver?.setPalette(currentPalette)
         }
 
-        // Тест связи (Запрос версии ПО камеры) -> CMD=0x0000, SUB=0x00
+        // Тест связи (отправка пинга в протоколе 7E)
         binding.btnPing.setOnClickListener {
-            log("-> Запрос версии ПО камеры...")
-            videoReceiver?.sendCommand(0x0000, 0x00, ByteArray(0))
+            videoReceiver?.send7eCommand(0x00.toByte(), byteArrayOf(0x01))
+            log("-> Пинг отправлен в порт 2")
         }
 
         // Свернуть / Развернуть лог
