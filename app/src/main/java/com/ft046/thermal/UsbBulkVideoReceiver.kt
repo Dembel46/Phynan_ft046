@@ -45,7 +45,6 @@ class UsbBulkVideoReceiver(
         cdcReadThread = null
     }
 
-    // Отправка команды во все командные каналы
     fun sendCommandToAll(packet: ByteArray, desc: String) {
         val conn = connection ?: return
 
@@ -60,7 +59,7 @@ class UsbBulkVideoReceiver(
         onLog("-> $desc (EP2: $s1 B, EP4: $s2 B, EP3: $s3 B)")
     }
 
-    // Калибровка затвора: отправляем заводской пакет FT046 и 7E
+    // Калибровка затвора
     fun triggerShutter() {
         // Заводской пакет FT046: FF 5A 00 03 00 00 00 00 00 00 F4 57
         val ff5a = byteArrayOf(
@@ -68,9 +67,19 @@ class UsbBulkVideoReceiver(
         )
         sendCommandToAll(ff5a, "NUC [FF 5A]")
 
-        // Пакет 7E: 7E 02 01 01 02 00 7E
+        // 7E протокол: 7E 02 01 01 02 00 7E
         val p7e = byteArrayOf(0x7E.toByte(), 0x02, 0x01, 0x01, 0x02, 0x00, 0x7E.toByte())
         sendCommandToAll(p7e, "NUC [7E]")
+    }
+
+    // Включение видеовыхода сенсора (Stream Start)
+    fun startSensorStream() {
+        // Команда активации видеовыхода FT046 (CMD 0x01 SUB 0x02 / CMD 0x05)
+        val cmdStart1 = byteArrayOf(0x7E.toByte(), 0x02, 0x05, 0x01, 0x06, 0x00, 0x7E.toByte())
+        sendCommandToAll(cmdStart1, "Start Stream [7E]")
+
+        val cmdStart2 = buildPacket(0x0001, 0x02, byteArrayOf(0x01))
+        sendCommandToAll(cmdStart2, "Start Video [FF 5A]")
     }
 
     fun setZoom(level: Int) {
@@ -167,8 +176,6 @@ class UsbBulkVideoReceiver(
             }
         }
 
-        onLog("Командные порты: EP2=${cmdEp1 != null}, EP4=${cmdEp2 != null}, EP3=${cmdEp3 != null}")
-
         cdcReadThread = Thread({
             val inBuf = ByteArray(512)
             var lastTempLog = 0L
@@ -225,7 +232,7 @@ class UsbBulkVideoReceiver(
         // 1. Активация портов телеметрии и команд
         setupCdcPorts(conn)
 
-        // 2. Инициализация ОБЕИХ частей UVC: Interface #2 (Control) и Interface #3 (Streaming)
+        // 2. Инициализация UVC интерфейсов
         var ctrlInterface: UsbInterface? = null
         var streamInterface: UsbInterface? = null
         var videoEndpoint: UsbEndpoint? = null
@@ -250,16 +257,10 @@ class UsbBulkVideoReceiver(
             return
         }
 
-        // ОБЯЗАТЕЛЬНО удерживаем Control-интерфейс #2 открытым!
-        ctrlInterface?.let {
-            val claimedCtrl = conn.claimInterface(it, true)
-            onLog("Захват Video Control (#2): $claimedCtrl")
-        }
+        ctrlInterface?.let { conn.claimInterface(it, true) }
+        conn.claimInterface(streamInterface, true)
 
-        val claimedStream = conn.claimInterface(streamInterface, true)
-        onLog("Захват Video Stream (#3): $claimedStream")
-
-        // 3. Согласование UVC Probe/Commit (34 байта)
+        // 3. Согласование параметров UVC Probe/Commit
         val probe = ByteArray(34)
         val r1 = conn.controlTransfer(0xA1, 0x81, 0x0100, streamInterface.id, probe, 34, 1000)
         if (r1 > 0) {
@@ -269,14 +270,15 @@ class UsbBulkVideoReceiver(
             onLog("UVC Commit зафиксирован (код: $r4)")
         }
 
-        // Автоматически взводим калибровку NUC сразу после Commit
-        try { Thread.sleep(200) } catch (_: Exception) {}
-        onLog("Автостарт калибровки NUC...")
+        // 4. Отправка команды старта видеотрансляции
+        try { Thread.sleep(150) } catch (_: Exception) {}
+        startSensorStream()
         triggerShutter()
 
-        // Буфер 16384 байт (стандарт ядра Linux для USB Host)
-        val packetSize = 16384
-        val packet = ByteArray(packetSize)
+        // Пробуем первичное чтение базовым размером пакета 512 байт (USB High-Speed)
+        var currentBufferSize = 512
+        var packet = ByteArray(currentBufferSize)
+
         val rawFrameBuffer = ByteArray(yuvFrameSize)
         val jpegStream = ByteArrayOutputStream(128 * 1024)
         var frameBufferIndex = 0
@@ -289,24 +291,28 @@ class UsbBulkVideoReceiver(
         var isJpegStream = false
         var attemptCount = 0
 
-        onLog("Старт непрерывного чтения EP 0x84 (буфер 16 КБ)...")
+        onLog("Старт опроса EP 0x84...")
 
         while (isRunning) {
-            // Читаем блок 16 КБ с таймаутом 500 мс
-            val read = conn.bulkTransfer(videoEndpoint, packet, packet.size, 500)
+            // Вычитываем пакет
+            val read = conn.bulkTransfer(videoEndpoint, packet, packet.size, 100)
 
             if (read > 0) {
                 totalBytesRead += read
                 if (totalBytesRead == read.toLong()) {
                     onLog("🎉 ПОТОК ПОШЕЛ! Принято: $read B")
+                    // Если первый пакет получен, увеличиваем буфер до 16 КБ для высокой скорости
+                    currentBufferSize = 16384
+                    packet = ByteArray(currentBufferSize)
+
                     if (read >= 2 && packet[0] == 0xFF.toByte() && packet[1] == 0xD8.toByte()) {
                         isJpegStream = true
-                        onLog("Формат потока: Сжатый MJPEG")
+                        onLog("Формат: MJPEG")
                     } else if (read >= 14 && packet[12] == 0xFF.toByte() && packet[13] == 0xD8.toByte()) {
                         isJpegStream = true
-                        onLog("Формат потока: MJPEG с заголовком UVC")
+                        onLog("Формат: MJPEG (UVC Header)")
                     } else {
-                        onLog("Формат потока: Сырой YUV422 (640x512)")
+                        onLog("Формат: YUV422")
                     }
                 }
 
@@ -382,11 +388,14 @@ class UsbBulkVideoReceiver(
                 }
             } else {
                 attemptCount++
-                // Выводим диагностику первых 3 попыток чтения и далее раз в 5 секунд
-                if (attemptCount <= 3 || attemptCount % 10 == 0) {
-                    onLog("Опрос EP 0x84 (попытка #$attemptCount): код=$read")
+                if (attemptCount == 1 || attemptCount % 25 == 0) {
+                    onLog("Опрос EP 0x84 (#$attemptCount): код=$read (размер пакета: ${packet.size} B)")
+                    // Если поток еще не отдается, периодически подталкиваем его командой старта
+                    if (attemptCount % 50 == 0) {
+                        startSensorStream()
+                    }
                 }
-                try { Thread.sleep(2) } catch (_: Exception) {}
+                try { Thread.sleep(5) } catch (_: Exception) {}
             }
         }
 
