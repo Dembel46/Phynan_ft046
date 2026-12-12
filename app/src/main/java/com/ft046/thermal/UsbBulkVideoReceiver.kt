@@ -18,7 +18,6 @@ class UsbBulkVideoReceiver(
 
     private var connection: UsbDeviceConnection? = null
 
-    // Порт 2 (EP 0x04) — подтвержденный рабочий канал управления
     private var cmdEp: UsbEndpoint? = null
     private var respEp: UsbEndpoint? = null
 
@@ -39,7 +38,7 @@ class UsbBulkVideoReceiver(
         cdcReadThread = null
     }
 
-    // --- ОТПРАВКА КОМАНД В ПРОТОКОЛЕ 7E (ПОДТВЕРЖДЕННЫЙ ПОРТ 2) ---
+    // --- ОТПРАВКА КОМАНД В ПРОТОКОЛЕ 7E ---
     fun send7eCommand(cmdId: Byte, payload: ByteArray) {
         val conn = connection
         val ep = cmdEp
@@ -48,7 +47,6 @@ class UsbBulkVideoReceiver(
             return
         }
 
-        // Структура: 7E [Len] [Cmd] [Payload...] [XOR Checksum] 00 7E
         val len = (payload.size + 2).toByte()
         var xorSum = len.toInt() xor cmdId.toInt()
         for (b in payload) {
@@ -71,7 +69,6 @@ class UsbBulkVideoReceiver(
         onLog("-> Отправлена команда [7E] CMD=0x${Integer.toHexString(cmdId.toInt() and 0xFF)} ($sent B)")
     }
 
-    // Дублирующая отправка классического пакета FT046 (FF 5A) с безопасной проверкой null
     fun sendFf5aCommand(cmd: Int, subCmd: Int, payload: ByteArray) {
         val conn = connection ?: return
         val ep = cmdEp ?: return
@@ -106,7 +103,6 @@ class UsbBulkVideoReceiver(
         conn.bulkTransfer(ep, packet, packet.size, 500)
     }
 
-    // Комплексная отправка (активация сенсора и затвора)
     fun triggerShutter() {
         send7eCommand(0x01.toByte(), byteArrayOf(0x01))
         send7eCommand(0x03.toByte(), byteArrayOf(0x00))
@@ -152,7 +148,6 @@ class UsbBulkVideoReceiver(
 
         onLog("Командный порт готов: EP 0x${Integer.toHexString(cmdEp?.address ?: 0)}")
 
-        // Запуск фонового парсера телеметрии и температуры
         cdcReadThread = Thread({
             val inBuf = ByteArray(512)
             var lastTempLogTime = 0L
@@ -192,10 +187,10 @@ class UsbBulkVideoReceiver(
         connection = conn
         onLog("Связь с ядром FT046 установлена.")
 
-        // 1. Активируем командный порт
+        // 1. Активация командных портов
         setupCdcPorts(conn)
 
-        // 2. Настраиваем видеоинтерфейсы UVC
+        // 2. Поиск UVC интерфейсов
         var ctrlInterface: UsbInterface? = null
         var streamInterface: UsbInterface? = null
         var videoEndpoint: UsbEndpoint? = null
@@ -223,21 +218,31 @@ class UsbBulkVideoReceiver(
         ctrlInterface?.let { conn.claimInterface(it, true) }
         conn.claimInterface(streamInterface, true)
 
-        // 3. Согласование UVC Commit
-        val probe = ByteArray(34)
+        // 3. Полный цикл UVC-согласования: GET_CUR -> SET_CUR PROBE -> GET_CUR -> SET_CUR COMMIT
+        val probe = ByteArray(26)
         var pLen = conn.controlTransfer(0xA1, 0x81, 0x0100, streamInterface.id, probe, probe.size, 1000)
-        if (pLen <= 0) {
-            pLen = conn.controlTransfer(0xA1, 0x81, 0x0100, streamInterface.id, probe, 26, 1000)
-        }
-
         if (pLen > 0) {
-            conn.controlTransfer(0x21, 0x01, 0x0100, streamInterface.id, probe, pLen, 1000)
-            conn.controlTransfer(0x21, 0x01, 0x0200, streamInterface.id, probe, pLen, 1000)
-            onLog("UVC Commit зафиксирован.")
+            // Убеждаемся, что формат и кадр не нулевые
+            if (probe[2] == 0.toByte()) probe[2] = 1.toByte()
+            if (probe[3] == 0.toByte()) probe[3] = 1.toByte()
+
+            conn.controlTransfer(0x21, 0x01, 0x0100, streamInterface.id, probe, pLen, 1000) // SET_CUR PROBE
+            conn.controlTransfer(0xA1, 0x81, 0x0100, streamInterface.id, probe, pLen, 1000) // Повторный GET_CUR PROBE
+            val commit = conn.controlTransfer(0x21, 0x01, 0x0200, streamInterface.id, probe, pLen, 1000) // COMMIT
+            onLog("UVC Commit зафиксирован (код: $commit)")
+        } else {
+            // Альтернативный размер для UVC 1.1 (34 байта)
+            val probe34 = ByteArray(34)
+            val pLen34 = conn.controlTransfer(0xA1, 0x81, 0x0100, streamInterface.id, probe34, probe34.size, 1000)
+            if (pLen34 > 0) {
+                conn.controlTransfer(0x21, 0x01, 0x0100, streamInterface.id, probe34, pLen34, 1000)
+                conn.controlTransfer(0x21, 0x01, 0x0200, streamInterface.id, probe34, pLen34, 1000)
+                onLog("UVC Commit (34 B) зафиксирован")
+            }
         }
 
-        // Автоматически отправляем стартовую команду калибровки
-        try { Thread.sleep(150) } catch (_: Exception) {}
+        // Запуск сенсора
+        try { Thread.sleep(200) } catch (_: Exception) {}
         triggerShutter()
 
         val packet = ByteArray(32768)
@@ -268,7 +273,7 @@ class UsbBulkVideoReceiver(
                     val b1 = packet[i].toInt() and 0xFF
                     val b2 = packet[i + 1].toInt() and 0xFF
 
-                    // JPEG Start of Image (FF D8)
+                    // Start of Image (FF D8)
                     if (b1 == 0xFF && b2 == 0xD8) {
                         frameStream.reset()
                         frameStream.write(0xFF)
@@ -277,7 +282,7 @@ class UsbBulkVideoReceiver(
                         continue
                     }
 
-                    // JPEG End of Image (FF D9)
+                    // End of Image (FF D9)
                     if (inJpeg && b1 == 0xFF && b2 == 0xD9) {
                         frameStream.write(0xFF)
                         frameStream.write(0xD9)
