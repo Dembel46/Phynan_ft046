@@ -18,12 +18,12 @@ class UsbBulkVideoReceiver(
 
     private var connection: UsbDeviceConnection? = null
 
-    // Выходные эндпоинты команд
-    private var cmdEp1: UsbEndpoint? = null // EP 0x02 (Intf 1)
-    private var cmdEp2: UsbEndpoint? = null // EP 0x04 (Intf 6)
-    private var cmdEp3: UsbEndpoint? = null // EP 0x03 (Intf 4, HID)
+    // Эндпоинты команд
+    private var cmdEp1: UsbEndpoint? = null // EP 0x02
+    private var cmdEp2: UsbEndpoint? = null // EP 0x04
+    private var cmdEp3: UsbEndpoint? = null // EP 0x03
 
-    // Входные эндпоинты ответов
+    // Эндпоинты ответов
     private var respEp1: UsbEndpoint? = null // EP 0x82
     private var respEp2: UsbEndpoint? = null // EP 0x86
 
@@ -45,7 +45,7 @@ class UsbBulkVideoReceiver(
         cdcReadThread = null
     }
 
-    // Отправка команды во все командные эндпоинты
+    // Отправка команды во все командные каналы
     fun sendCommandToAll(packet: ByteArray, desc: String) {
         val conn = connection ?: return
 
@@ -136,13 +136,11 @@ class UsbBulkVideoReceiver(
 
         for (i in 0 until device.interfaceCount) {
             val uif = device.getInterface(i)
-            // Инициализация портов CDC
             if (uif.interfaceClass == 2) {
                 conn.claimInterface(uif, true)
                 conn.controlTransfer(0x21, 0x20, 0, uif.id, lineCoding, lineCoding.size, 1000)
                 conn.controlTransfer(0x21, 0x22, 0x0003, uif.id, null, 0, 1000)
             }
-            // Данные CDC (1 и 6)
             if (uif.interfaceClass == 10) {
                 conn.claimInterface(uif, true)
                 for (e in 0 until uif.endpointCount) {
@@ -157,7 +155,6 @@ class UsbBulkVideoReceiver(
                     }
                 }
             }
-            // Интерфейс 4 (HID / Vendor)
             if (uif.id == 4 || uif.interfaceClass == 3) {
                 conn.claimInterface(uif, true)
                 for (e in 0 until uif.endpointCount) {
@@ -228,12 +225,14 @@ class UsbBulkVideoReceiver(
         // 1. Активация портов телеметрии и команд
         setupCdcPorts(conn)
 
-        // 2. Инициализация UVC Streaming интерфейса (#3)
+        // 2. Инициализация ОБЕИХ частей UVC: Interface #2 (Control) и Interface #3 (Streaming)
+        var ctrlInterface: UsbInterface? = null
         var streamInterface: UsbInterface? = null
         var videoEndpoint: UsbEndpoint? = null
 
         for (i in 0 until device.interfaceCount) {
             val uif = device.getInterface(i)
+            if (uif.id == 2) ctrlInterface = uif
             if (uif.id == 3 || (uif.interfaceClass == 14 && uif.interfaceSubclass == 2)) {
                 streamInterface = uif
                 for (e in 0 until uif.endpointCount) {
@@ -251,7 +250,14 @@ class UsbBulkVideoReceiver(
             return
         }
 
-        conn.claimInterface(streamInterface, true)
+        // ОБЯЗАТЕЛЬНО удерживаем Control-интерфейс #2 открытым!
+        ctrlInterface?.let {
+            val claimedCtrl = conn.claimInterface(it, true)
+            onLog("Захват Video Control (#2): $claimedCtrl")
+        }
+
+        val claimedStream = conn.claimInterface(streamInterface, true)
+        onLog("Захват Video Stream (#3): $claimedStream")
 
         // 3. Согласование UVC Probe/Commit (34 байта)
         val probe = ByteArray(34)
@@ -263,7 +269,12 @@ class UsbBulkVideoReceiver(
             onLog("UVC Commit зафиксирован (код: $r4)")
         }
 
-        // Аппаратный буфер чтения ровно 16384 байт (предел ядра Linux devio.c)
+        // Автоматически взводим калибровку NUC сразу после Commit
+        try { Thread.sleep(200) } catch (_: Exception) {}
+        onLog("Автостарт калибровки NUC...")
+        triggerShutter()
+
+        // Буфер 16384 байт (стандарт ядра Linux для USB Host)
         val packetSize = 16384
         val packet = ByteArray(packetSize)
         val rawFrameBuffer = ByteArray(yuvFrameSize)
@@ -276,19 +287,18 @@ class UsbBulkVideoReceiver(
         var totalBytesRead = 0L
         var framesCount = 0L
         var isJpegStream = false
-        var logCounter = 0
+        var attemptCount = 0
 
-        onLog("Запущено прямое чтение (буфер 16 КБ)...")
+        onLog("Старт непрерывного чтения EP 0x84 (буфер 16 КБ)...")
 
         while (isRunning) {
-            // Читаем блок 16 КБ с таймаутом 200 мс
-            val read = conn.bulkTransfer(videoEndpoint, packet, packet.size, 200)
+            // Читаем блок 16 КБ с таймаутом 500 мс
+            val read = conn.bulkTransfer(videoEndpoint, packet, packet.size, 500)
 
             if (read > 0) {
                 totalBytesRead += read
                 if (totalBytesRead == read.toLong()) {
                     onLog("🎉 ПОТОК ПОШЕЛ! Принято: $read B")
-                    // Проверяем первый пакет на маркер JPEG
                     if (read >= 2 && packet[0] == 0xFF.toByte() && packet[1] == 0xD8.toByte()) {
                         isJpegStream = true
                         onLog("Формат потока: Сжатый MJPEG")
@@ -301,7 +311,6 @@ class UsbBulkVideoReceiver(
                 }
 
                 if (isJpegStream) {
-                    // --- ОБРАБОТКА MJPEG ---
                     var offset = 0
                     if (read >= 12 && packet[0] == 0x0C.toByte()) offset = 12
 
@@ -338,7 +347,6 @@ class UsbBulkVideoReceiver(
                         jpegStream.write(b1)
                     }
                 } else {
-                    // --- ОБРАБОТКА НЕ СЖАТОГО YUV422 ---
                     var offset = 0
                     var payloadLen = read
 
@@ -373,15 +381,17 @@ class UsbBulkVideoReceiver(
                     }
                 }
             } else {
-                logCounter++
-                if (logCounter % 50 == 0) {
-                    onLog("Ожидание данных (код возврата: $read)...")
+                attemptCount++
+                // Выводим диагностику первых 3 попыток чтения и далее раз в 5 секунд
+                if (attemptCount <= 3 || attemptCount % 10 == 0) {
+                    onLog("Опрос EP 0x84 (попытка #$attemptCount): код=$read")
                 }
                 try { Thread.sleep(2) } catch (_: Exception) {}
             }
         }
 
         try {
+            ctrlInterface?.let { conn.releaseInterface(it) }
             conn.releaseInterface(streamInterface)
             conn.close()
         } catch (_: Exception) {}
