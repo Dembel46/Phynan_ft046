@@ -1,5 +1,5 @@
 package com.ft046.thermal
-
+import android.view.View
 import android.Manifest
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
