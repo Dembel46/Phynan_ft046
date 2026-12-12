@@ -20,10 +20,10 @@
     <!-- Левая панель: Кнопки тепловизора + Лог -->
     <LinearLayout
         android:id="@+id/leftPanel"
-        android:layout_width="280dp"
+        android:layout_width="290dp"
         android:layout_height="0dp"
         android:orientation="vertical"
-        android:padding="8dp"
+        android:padding="6dp"
         android:background="#B3000000"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent"
@@ -39,38 +39,54 @@
             <Button
                 android:id="@+id/btnNuc"
                 android:layout_width="match_parent"
-                android:layout_height="40dp"
+                android:layout_height="38dp"
                 android:text="NUC (Калибровка)"
                 android:textSize="12sp" />
 
-            <Button
-                android:id="@+id/btnZoom"
+            <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="40dp"
-                android:layout_marginTop="4dp"
-                android:text="Zoom: 1x"
-                android:textSize="12sp" />
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:layout_marginTop="2dp">
+
+                <Button
+                    android:id="@+id/btnZoom"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="Zoom: 1x"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnPalette"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="4dp"
+                    android:text="Палитра"
+                    android:textSize="12sp" />
+            </LinearLayout>
 
             <Button
-                android:id="@+id/btnPalette"
+                android:id="@+id/btnPing"
                 android:layout_width="match_parent"
-                android:layout_height="40dp"
-                android:layout_marginTop="4dp"
-                android:text="Палитра"
-                android:textSize="12sp" />
+                android:layout_height="34dp"
+                android:layout_marginTop="2dp"
+                android:text="Тест связи (Версия)"
+                android:textSize="11sp" />
         </LinearLayout>
 
         <!-- Полоса управления логом -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
+            android:layout_marginTop="4dp"
             android:orientation="horizontal">
 
             <Button
                 android:id="@+id/btnToggleLog"
                 android:layout_width="0dp"
-                android:layout_height="34dp"
+                android:layout_height="32dp"
                 android:layout_weight="1"
                 android:text="Лог ▲"
                 android:textSize="11sp" />
@@ -78,13 +94,13 @@
             <Button
                 android:id="@+id/btnCopyLog"
                 android:layout_width="wrap_content"
-                android:layout_height="34dp"
+                android:layout_height="32dp"
                 android:layout_marginStart="4dp"
                 android:text="Копировать"
                 android:textSize="11sp" />
         </LinearLayout>
 
-        <!-- Большой вертикальный лог -->
+        <!-- Высокий вертикальный лог -->
         <ScrollView
             android:id="@+id/logScrollView"
             android:layout_width="match_parent"
@@ -92,7 +108,7 @@
             android:layout_weight="1"
             android:layout_marginTop="4dp"
             android:fillViewport="true"
-            android:background="#222222">
+            android:background="#1E1E1E">
 
             <TextView
                 android:id="@+id/tvStatus"
@@ -103,7 +119,7 @@
                 android:textSize="10sp"
                 android:fontFamily="monospace"
                 android:textIsSelectable="true"
-                android:text="Ожидание подключения FT046...\n" />
+                android:text="Ожидание FT046...\n" />
         </ScrollView>
     </LinearLayout>
 
