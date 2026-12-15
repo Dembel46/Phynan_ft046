@@ -1,48 +1,37 @@
 package com.ft046.thermal
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.hardware.usb.*
-import java.io.ByteArrayOutputStream
 
 class UsbBulkVideoReceiver(
     private val usbManager: UsbManager,
     private val device: UsbDevice,
-    private val onLog: (String) -> Unit,
-    private val onFrameReady: (Bitmap) -> Unit
+    private val onLog: (String) -> Unit
 ) {
     @Volatile
     private var isRunning = false
-    private var videoThread: Thread? = null
     private var cdcReadThread: Thread? = null
 
     private var connection: UsbDeviceConnection? = null
 
-    // Эндпоинты команд
     private var cmdEp1: UsbEndpoint? = null // EP 0x02
     private var cmdEp2: UsbEndpoint? = null // EP 0x04
     private var cmdEp3: UsbEndpoint? = null // EP 0x03
 
-    // Эндпоинты ответов
     private var respEp1: UsbEndpoint? = null // EP 0x82
     private var respEp2: UsbEndpoint? = null // EP 0x86
-
-    val width = 640
-    val height = 512
-    private val yuvFrameSize = width * height * 2 // 655360 байт
 
     fun start() {
         if (isRunning) return
         isRunning = true
-        videoThread = Thread({ runVideoLoop() }, "FT046-VideoStream").apply { start() }
+        initAndStartCdc()
     }
 
     fun stop() {
         isRunning = false
-        videoThread?.interrupt()
         cdcReadThread?.interrupt()
-        videoThread = null
         cdcReadThread = null
+        try { connection?.close() } catch (_: Exception) {}
+        connection = null
     }
 
     fun sendCommandToAll(packet: ByteArray, desc: String) {
@@ -59,22 +48,17 @@ class UsbBulkVideoReceiver(
         onLog("-> $desc (EP2: $s1 B, EP4: $s2 B, EP3: $s3 B)")
     }
 
-    // Калибровка затвора
     fun triggerShutter() {
-        // Заводской пакет FT046: FF 5A 00 03 00 00 00 00 00 00 F4 57
         val ff5a = byteArrayOf(
             0xFF.toByte(), 0x5A.toByte(), 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF4.toByte(), 0x57
         )
         sendCommandToAll(ff5a, "NUC [FF 5A]")
 
-        // 7E протокол: 7E 02 01 01 02 00 7E
         val p7e = byteArrayOf(0x7E.toByte(), 0x02, 0x01, 0x01, 0x02, 0x00, 0x7E.toByte())
         sendCommandToAll(p7e, "NUC [7E]")
     }
 
-    // Включение видеовыхода сенсора (Stream Start)
     fun startSensorStream() {
-        // Команда активации видеовыхода FT046 (CMD 0x01 SUB 0x02 / CMD 0x05)
         val cmdStart1 = byteArrayOf(0x7E.toByte(), 0x02, 0x05, 0x01, 0x06, 0x00, 0x7E.toByte())
         sendCommandToAll(cmdStart1, "Start Stream [7E]")
 
@@ -137,7 +121,14 @@ class UsbBulkVideoReceiver(
         return sb.toString().trim()
     }
 
-    private fun setupCdcPorts(conn: UsbDeviceConnection) {
+    private fun initAndStartCdc() {
+        val conn = usbManager.openDevice(device)
+        if (conn == null) {
+            onLog("ОШИБКА: не удалось открыть устройство")
+            return
+        }
+        connection = conn
+
         val lineCoding = byteArrayOf(
             0x00.toByte(), 0xC2.toByte(), 0x01.toByte(), 0x00.toByte(), // 115200
             0x00.toByte(), 0x00.toByte(), 0x08.toByte()
@@ -175,6 +166,8 @@ class UsbBulkVideoReceiver(
                 }
             }
         }
+
+        onLog("Командные порты FT046 активированы.")
 
         cdcReadThread = Thread({
             val inBuf = ByteArray(512)
@@ -218,193 +211,9 @@ class UsbBulkVideoReceiver(
                 }
             }
         }, "FT046-Telemetry").apply { start() }
-    }
 
-    private fun runVideoLoop() {
-        val conn = usbManager.openDevice(device)
-        if (conn == null) {
-            onLog("ОШИБКА: openDevice вернул null!")
-            return
-        }
-        connection = conn
-        onLog("Связь с ядром FT046 установлена.")
-
-        // 1. Активация портов телеметрии и команд
-        setupCdcPorts(conn)
-
-        // 2. Инициализация UVC интерфейсов
-        var ctrlInterface: UsbInterface? = null
-        var streamInterface: UsbInterface? = null
-        var videoEndpoint: UsbEndpoint? = null
-
-        for (i in 0 until device.interfaceCount) {
-            val uif = device.getInterface(i)
-            if (uif.id == 2) ctrlInterface = uif
-            if (uif.id == 3 || (uif.interfaceClass == 14 && uif.interfaceSubclass == 2)) {
-                streamInterface = uif
-                for (e in 0 until uif.endpointCount) {
-                    val ep = uif.getEndpoint(e)
-                    if (ep.direction == UsbConstants.USB_DIR_IN && ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
-                        videoEndpoint = ep
-                        break
-                    }
-                }
-            }
-        }
-
-        if (streamInterface == null || videoEndpoint == null) {
-            onLog("ОШИБКА: Видеоэндпоинт 0x84 не найден!")
-            return
-        }
-
-        ctrlInterface?.let { conn.claimInterface(it, true) }
-        conn.claimInterface(streamInterface, true)
-
-        // 3. Согласование параметров UVC Probe/Commit
-        val probe = ByteArray(34)
-        val r1 = conn.controlTransfer(0xA1, 0x81, 0x0100, streamInterface.id, probe, 34, 1000)
-        if (r1 > 0) {
-            conn.controlTransfer(0x21, 0x01, 0x0100, streamInterface.id, probe, 34, 1000)
-            conn.controlTransfer(0xA1, 0x81, 0x0100, streamInterface.id, probe, 34, 1000)
-            val r4 = conn.controlTransfer(0x21, 0x01, 0x0200, streamInterface.id, probe, 34, 1000)
-            onLog("UVC Commit зафиксирован (код: $r4)")
-        }
-
-        // 4. Отправка команды старта видеотрансляции
-        try { Thread.sleep(150) } catch (_: Exception) {}
+        // Стартовый взвод сенсора
+        try { Thread.sleep(200) } catch (_: Exception) {}
         startSensorStream()
-        triggerShutter()
-
-        // Пробуем первичное чтение базовым размером пакета 512 байт (USB High-Speed)
-        var currentBufferSize = 512
-        var packet = ByteArray(currentBufferSize)
-
-        val rawFrameBuffer = ByteArray(yuvFrameSize)
-        val jpegStream = ByteArrayOutputStream(128 * 1024)
-        var frameBufferIndex = 0
-
-        val pixelArray = IntArray(width * height)
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-
-        var totalBytesRead = 0L
-        var framesCount = 0L
-        var isJpegStream = false
-        var attemptCount = 0
-
-        onLog("Старт опроса EP 0x84...")
-
-        while (isRunning) {
-            // Вычитываем пакет
-            val read = conn.bulkTransfer(videoEndpoint, packet, packet.size, 100)
-
-            if (read > 0) {
-                totalBytesRead += read
-                if (totalBytesRead == read.toLong()) {
-                    onLog("🎉 ПОТОК ПОШЕЛ! Принято: $read B")
-                    // Если первый пакет получен, увеличиваем буфер до 16 КБ для высокой скорости
-                    currentBufferSize = 16384
-                    packet = ByteArray(currentBufferSize)
-
-                    if (read >= 2 && packet[0] == 0xFF.toByte() && packet[1] == 0xD8.toByte()) {
-                        isJpegStream = true
-                        onLog("Формат: MJPEG")
-                    } else if (read >= 14 && packet[12] == 0xFF.toByte() && packet[13] == 0xD8.toByte()) {
-                        isJpegStream = true
-                        onLog("Формат: MJPEG (UVC Header)")
-                    } else {
-                        onLog("Формат: YUV422")
-                    }
-                }
-
-                if (isJpegStream) {
-                    var offset = 0
-                    if (read >= 12 && packet[0] == 0x0C.toByte()) offset = 12
-
-                    for (i in offset until read - 1) {
-                        val b1 = packet[i].toInt() and 0xFF
-                        val b2 = packet[i + 1].toInt() and 0xFF
-
-                        if (b1 == 0xFF && b2 == 0xD8) {
-                            jpegStream.reset()
-                            jpegStream.write(0xFF)
-                            jpegStream.write(0xD8)
-                            continue
-                        }
-
-                        if (b1 == 0xFF && b2 == 0xD9) {
-                            jpegStream.write(0xFF)
-                            jpegStream.write(0xD9)
-
-                            val jpegData = jpegStream.toByteArray()
-                            if (jpegData.size > 512) {
-                                val bmp = BitmapFactory.decodeByteArray(jpegData, 0, jpegData.size)
-                                if (bmp != null) {
-                                    framesCount++
-                                    if (framesCount % 30L == 0L) {
-                                        onLog("Кадров MJPEG: $framesCount")
-                                    }
-                                    onFrameReady(bmp)
-                                }
-                            }
-                            jpegStream.reset()
-                            continue
-                        }
-
-                        jpegStream.write(b1)
-                    }
-                } else {
-                    var offset = 0
-                    var payloadLen = read
-
-                    if (read >= 12 && packet[0] == 0x0C.toByte()) {
-                        offset = 12
-                        payloadLen -= 12
-                    }
-
-                    val spaceLeft = yuvFrameSize - frameBufferIndex
-                    val toCopy = minOf(payloadLen, spaceLeft)
-
-                    System.arraycopy(packet, offset, rawFrameBuffer, frameBufferIndex, toCopy)
-                    frameBufferIndex += toCopy
-
-                    if (frameBufferIndex >= yuvFrameSize) {
-                        framesCount++
-                        if (framesCount % 30L == 0L) {
-                            onLog("Кадров YUV422: $framesCount (50 FPS)")
-                        }
-
-                        var p = 0
-                        for (px in 0 until width * height) {
-                            val y = rawFrameBuffer[p].toInt() and 0xFF
-                            pixelArray[px] = (0xFF shl 24) or (y shl 16) or (y shl 8) or y
-                            p += 2
-                        }
-
-                        bitmap.setPixels(pixelArray, 0, width, 0, 0, width, height)
-                        onFrameReady(bitmap)
-
-                        frameBufferIndex = 0
-                    }
-                }
-            } else {
-                attemptCount++
-                if (attemptCount == 1 || attemptCount % 25 == 0) {
-                    onLog("Опрос EP 0x84 (#$attemptCount): код=$read (размер пакета: ${packet.size} B)")
-                    // Если поток еще не отдается, периодически подталкиваем его командой старта
-                    if (attemptCount % 50 == 0) {
-                        startSensorStream()
-                    }
-                }
-                try { Thread.sleep(5) } catch (_: Exception) {}
-            }
-        }
-
-        try {
-            ctrlInterface?.let { conn.releaseInterface(it) }
-            conn.releaseInterface(streamInterface)
-            conn.close()
-        } catch (_: Exception) {}
-        connection = null
-        onLog("Поток закрыт.")
     }
 }
