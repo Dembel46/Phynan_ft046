@@ -6,12 +6,11 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <!-- Экран видеопотока -->
-    <ImageView
-        android:id="@+id/cameraView"
+    <!-- Аппаратный видеоэкран UVC -->
+    <SurfaceView
+        android:id="@+id/cameraSurfaceView"
         android:layout_width="0dp"
         android:layout_height="0dp"
-        android:scaleType="fitCenter"
         app:layout_constraintTop_toTopOf="parent"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintStart_toStartOf="parent"
@@ -29,7 +28,6 @@
         app:layout_constraintTop_toTopOf="parent"
         app:layout_constraintBottom_toBottomOf="parent">
 
-        <!-- Кнопки управления тепловизором -->
         <LinearLayout
             android:id="@+id/controlsContainer"
             android:layout_width="match_parent"
@@ -76,7 +74,6 @@
                 android:textSize="11sp" />
         </LinearLayout>
 
-        <!-- Полоса управления логом -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -100,7 +97,6 @@
                 android:textSize="11sp" />
         </LinearLayout>
 
-        <!-- Высокий вертикальный лог -->
         <ScrollView
             android:id="@+id/logScrollView"
             android:layout_width="match_parent"
