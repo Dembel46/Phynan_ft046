@@ -26,7 +26,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var usbManager: UsbManager
 
-    // Официальный менеджер UVCAndroid
+    // Официальный менеджер библиотеки UVCAndroid
     private var cameraHelper: CameraHelper? = null
 
     // Драйвер команд FT046 и телеметрии
