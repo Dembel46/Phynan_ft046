@@ -17,7 +17,6 @@ class Ft046UartController(private val context: Context) {
         val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(manager)
         if (drivers.isEmpty()) return false
 
-        // Ищем драйвер для внешнего UART (CP2102, CH340, FTDI)
         val driver = if (targetDevice != null) {
             drivers.firstOrNull { it.device.deviceId == targetDevice.deviceId } ?: drivers[0]
         } else {
@@ -30,8 +29,8 @@ class Ft046UartController(private val context: Context) {
         return try {
             port.open(connection)
             port.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
-            port.dtr = true
-            port.rts = true
+            port.setDTR(true)
+            port.setRTS(true)
             serialPort = port
             true
         } catch (e: IOException) {
@@ -62,14 +61,17 @@ class Ft046UartController(private val context: Context) {
         packet[8] = ((len shr 16) and 0xFF).toByte()
         packet[9] = ((len shr 24) and 0xFF).toByte()
 
-        if (len > 0) {
-            System.arraycopy(payload, 0, packet, 10, len)
-        }
+        if (len > 0) System.arraycopy(payload, 0, packet, 10, len)
 
-        val crc = crc16Modbus(packet, 10 + len)
-        val crcOffset = 10 + len
-        packet[crcOffset] = (crc and 0xFF).toByte()
-        packet[crcOffset + 1] = ((crc shr 8) and 0xFF).toByte()
+        var crc = 0xFFFF
+        for (i in 0 until 10 + len) {
+            crc = crc xor (packet[i].toInt() and 0xFF)
+            for (j in 0 until 8) {
+                crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0xA001 else crc ushr 1
+            }
+        }
+        packet[10 + len] = (crc and 0xFF).toByte()
+        packet[10 + len + 1] = ((crc shr 8) and 0xFF).toByte()
 
         return try {
             port.write(packet, 1000)
@@ -77,16 +79,5 @@ class Ft046UartController(private val context: Context) {
         } catch (e: IOException) {
             false
         }
-    }
-
-    private fun crc16Modbus(data: ByteArray, length: Int): Int {
-        var crc = 0xFFFF
-        for (i in 0 until length) {
-            crc = crc xor (data[i].toInt() and 0xFF)
-            for (j in 0 until 8) {
-                crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0xA001 else crc ushr 1
-            }
-        }
-        return crc
     }
 }
