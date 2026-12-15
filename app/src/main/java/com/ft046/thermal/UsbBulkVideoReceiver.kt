@@ -212,7 +212,6 @@ class UsbBulkVideoReceiver(
             }
         }, "FT046-Telemetry").apply { start() }
 
-        // Стартовый взвод сенсора
         try { Thread.sleep(200) } catch (_: Exception) {}
         startSensorStream()
     }
