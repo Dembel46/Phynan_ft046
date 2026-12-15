@@ -1,17 +1,12 @@
 package com.ft046.thermal
 
 import android.Manifest
-import android.app.PendingIntent
-import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
-import android.os.Build
 import android.os.Bundle
 import android.view.SurfaceHolder
 import android.view.View
@@ -22,10 +17,6 @@ import androidx.core.content.ContextCompat
 import com.ft046.thermal.databinding.ActivityMainBinding
 import com.serenegiant.usb.USBMonitor
 import com.serenegiant.usb.UVCCamera
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -34,11 +25,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var usbManager: UsbManager
 
-    // Нативный монитор UVC-камеры
     private var usbMonitor: USBMonitor? = null
     private var uvcCamera: UVCCamera? = null
 
-    // Драйвер команд и телеметрии FT046
     private var cmdDriver: UsbBulkVideoReceiver? = null
 
     private var currentZoom = 0
@@ -105,13 +94,11 @@ class MainActivity : AppCompatActivity() {
                 if (device == null || ctrlBlock == null) return
                 log("UVC-соединение подтверждено! Запуск нативного потока 640x512...")
 
-                // 1. Запуск командного контроллера FT046
                 if (cmdDriver == null) {
                     cmdDriver = UsbBulkVideoReceiver(usbManager, device, ::log)
                     cmdDriver?.start()
                 }
 
-                // 2. Старт нативной камеры через аппаратный дескриптор V4L2
                 startUvcCamera(ctrlBlock)
             }
 
@@ -127,7 +114,9 @@ class MainActivity : AppCompatActivity() {
 
         binding.cameraSurfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
-                uvcCamera?.setPreviewDisplay(holder)
+                try {
+                    uvcCamera?.setPreviewDisplay(holder.surface)
+                } catch (_: Exception) {}
             }
 
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
@@ -142,22 +131,28 @@ class MainActivity : AppCompatActivity() {
         try {
             val camera = UVCCamera()
             camera.open(ctrlBlock)
-            log("Нативное UVC ядро открыто. Согласование 640x512...")
+            log("Нативное UVC ядро открыто.")
 
-            // Задаем параметры FT046: 640x512, 1-30 FPS, YUV/MJPEG
             try {
                 camera.setPreviewSize(640, 512, UVCCamera.FRAME_FORMAT_YUYV)
                 log("Режим: YUV422 (640x512)")
             } catch (_: Exception) {
-                camera.setPreviewSize(640, 512, UVCCamera.FRAME_FORMAT_MJPEG)
-                log("Режим: MJPEG (640x512)")
+                try {
+                    camera.setPreviewSize(640, 512, UVCCamera.FRAME_FORMAT_MJPEG)
+                    log("Режим: MJPEG (640x512)")
+                } catch (e: Exception) {
+                    log("setPreviewSize: ${e.message}")
+                }
             }
 
-            camera.setPreviewDisplay(binding.cameraSurfaceView.holder)
-            camera.startPreview()
+            val surface = binding.cameraSurfaceView.holder.surface
+            if (surface != null && surface.isValid) {
+                camera.setPreviewDisplay(surface)
+                camera.startPreview()
+            }
             uvcCamera = camera
 
-            log("🎉 УСПЕХ! Видеопоток FT046 запущен на экране!")
+            log("🎉 УСПЕХ! Нативное видео FT046 запущено на экране!")
         } catch (e: Exception) {
             log("Ошибка старта UVC: ${e.message}")
         }
