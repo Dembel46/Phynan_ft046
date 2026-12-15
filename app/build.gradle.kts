@@ -49,6 +49,9 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
 
-    // Официальный нативный UVC-движок из Maven Central (libusb + libuvc)
+    // Библиотека USB-UART для внешних адаптеров
+    implementation("com.github.mik3y:usb-serial-for-android:3.8.0")
+
+    // Нативный UVC-движок из Maven Central
     implementation("com.herohan:UVCAndroid:1.0.13")
 }
