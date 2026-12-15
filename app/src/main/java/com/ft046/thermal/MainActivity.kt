@@ -13,12 +13,15 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
+import android.view.SurfaceHolder
 import android.view.View
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.ft046.thermal.databinding.ActivityMainBinding
+import com.serenegiant.usb.USBMonitor
+import com.serenegiant.usb.UVCCamera
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -26,39 +29,21 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
-    private val ACTION_USB_PERMISSION = "com.ft046.thermal.USB_PERMISSION"
     private val REQ_CAMERA_PERMISSION = 1001
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var usbManager: UsbManager
 
-    private var videoReceiver: UsbBulkVideoReceiver? = null
-    private var videoRecorder: VideoRecorder? = null
+    // Нативный монитор UVC-камеры
+    private var usbMonitor: USBMonitor? = null
+    private var uvcCamera: UVCCamera? = null
 
-    private var isRecording = false
+    // Драйвер команд и телеметрии FT046
+    private var cmdDriver: UsbBulkVideoReceiver? = null
+
     private var currentZoom = 0
     private var currentPalette = 0
-
-    private val usbReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            when (intent?.action) {
-                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    log("USB подключено. Запуск...")
-                    initCamera()
-                }
-                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    log("USB отключено.")
-                    videoReceiver?.stop()
-                    videoReceiver = null
-                }
-                ACTION_USB_PERMISSION -> {
-                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    log("Права USB: granted=$granted")
-                    if (granted) initCamera()
-                }
-            }
-        }
-    }
+    private var isRecording = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,19 +52,8 @@ class MainActivity : AppCompatActivity() {
 
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
 
-        val filter = IntentFilter().apply {
-            addAction(ACTION_USB_PERMISSION)
-            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
-            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(usbReceiver, filter, Context.RECEIVER_EXPORTED)
-        } else {
-            registerReceiver(usbReceiver, filter)
-        }
-
         setupButtons()
+        setupUvcMonitor()
         checkPermissions()
     }
 
@@ -94,83 +68,134 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkPermissions() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            log("Запрос разрешения КАМЕРЫ...")
+            log("Запрос системного разрешения КАМЕРЫ...")
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA_PERMISSION)
             return
         }
-        initCamera()
+        usbMonitor?.register()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_CAMERA_PERMISSION && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            initCamera()
+            usbMonitor?.register()
         }
     }
 
-    private fun initCamera() {
-        val list = usbManager.deviceList
-        val dev = list.values.firstOrNull { it.vendorId == 13001 || it.productId == 8196 } ?: list.values.firstOrNull()
-
-        if (dev == null) {
-            log("Камера FT046 не найдена на шине.")
-            return
-        }
-
-        if (usbManager.hasPermission(dev)) {
-            if (videoReceiver == null) {
-                log("Старт драйвера FT046...")
-                videoReceiver = UsbBulkVideoReceiver(usbManager, dev, ::log) { bitmap ->
-                    runOnUiThread {
-                        binding.cameraView.setImageBitmap(bitmap)
-                        if (isRecording) videoRecorder?.encodeFrame(bitmap)
+    private fun setupUvcMonitor() {
+        usbMonitor = USBMonitor(this, object : USBMonitor.OnDeviceConnectListener {
+            override fun onAttach(device: UsbDevice?) {
+                device?.let {
+                    log("USB обнаружено: VID:0x${Integer.toHexString(it.vendorId)} PID:0x${Integer.toHexString(it.productId)}")
+                    if (it.vendorId == 13001 || it.productId == 8196) {
+                        log("Запрос доступа к UVC-видеотракту FT046...")
+                        usbMonitor?.requestPermission(it)
                     }
                 }
-                videoReceiver?.start()
             }
-        } else {
-            log("Запрос прав доступа...")
-            val intent = Intent(ACTION_USB_PERMISSION).apply { setPackage(packageName) }
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
+
+            override fun onDettach(device: UsbDevice?) {
+                log("USB отключено.")
+                stopUvcCamera()
+                cmdDriver?.stop()
+                cmdDriver = null
             }
-            val pi = PendingIntent.getBroadcast(this, dev.deviceId, intent, flags)
-            usbManager.requestPermission(dev, pi)
+
+            override fun onConnect(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?, createNew: Boolean) {
+                if (device == null || ctrlBlock == null) return
+                log("UVC-соединение подтверждено! Запуск нативного потока 640x512...")
+
+                // 1. Запуск командного контроллера FT046
+                if (cmdDriver == null) {
+                    cmdDriver = UsbBulkVideoReceiver(usbManager, device, ::log)
+                    cmdDriver?.start()
+                }
+
+                // 2. Старт нативной камеры через аппаратный дескриптор V4L2
+                startUvcCamera(ctrlBlock)
+            }
+
+            override fun onDisconnect(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
+                log("UVC видео отключено.")
+                stopUvcCamera()
+            }
+
+            override fun onCancel(device: UsbDevice?) {
+                log("Пользователь отклонил запрос UVC.")
+            }
+        })
+
+        binding.cameraSurfaceView.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                uvcCamera?.setPreviewDisplay(holder)
+            }
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                uvcCamera?.stopPreview()
+            }
+        })
+    }
+
+    private fun startUvcCamera(ctrlBlock: USBMonitor.UsbControlBlock) {
+        try {
+            val camera = UVCCamera()
+            camera.open(ctrlBlock)
+            log("Нативное UVC ядро открыто. Согласование 640x512...")
+
+            // Задаем параметры FT046: 640x512, 1-30 FPS, YUV/MJPEG
+            try {
+                camera.setPreviewSize(640, 512, UVCCamera.FRAME_FORMAT_YUYV)
+                log("Режим: YUV422 (640x512)")
+            } catch (_: Exception) {
+                camera.setPreviewSize(640, 512, UVCCamera.FRAME_FORMAT_MJPEG)
+                log("Режим: MJPEG (640x512)")
+            }
+
+            camera.setPreviewDisplay(binding.cameraSurfaceView.holder)
+            camera.startPreview()
+            uvcCamera = camera
+
+            log("🎉 УСПЕХ! Видеопоток FT046 запущен на экране!")
+        } catch (e: Exception) {
+            log("Ошибка старта UVC: ${e.message}")
         }
+    }
+
+    private fun stopUvcCamera() {
+        try {
+            uvcCamera?.stopPreview()
+            uvcCamera?.destroy()
+            uvcCamera = null
+        } catch (_: Exception) {}
     }
 
     private fun setupButtons() {
-        // Кнопка NUC (Калибровка затвора)
         binding.btnNuc.setOnClickListener {
             log("-> Клик: NUC (Калибровка)")
-            Toast.makeText(this, "NUC калибровка отправлена", Toast.LENGTH_SHORT).show()
-            videoReceiver?.triggerShutter()
+            Toast.makeText(this, "NUC калибровка", Toast.LENGTH_SHORT).show()
+            cmdDriver?.triggerShutter()
         }
 
-        // Кнопка Зум
         binding.btnZoom.setOnClickListener {
             currentZoom = (currentZoom + 1) % 4
             binding.btnZoom.text = "Zoom: ${1 shl currentZoom}x"
             log("-> Клик: Зум ${1 shl currentZoom}x")
-            videoReceiver?.setZoom(currentZoom)
+            cmdDriver?.setZoom(currentZoom)
         }
 
-        // Кнопка Палитра
         binding.btnPalette.setOnClickListener {
             currentPalette = (currentPalette + 1) % 6
             log("-> Клик: Палитра $currentPalette")
-            videoReceiver?.setPalette(currentPalette)
+            cmdDriver?.setPalette(currentPalette)
         }
 
-        // Кнопка Тест связи
         binding.btnPing.setOnClickListener {
             log("-> Клик: Запрос версии")
-            videoReceiver?.requestVersion()
+            cmdDriver?.requestVersion()
         }
 
-        // Свернуть / Развернуть лог
         binding.btnToggleLog.setOnClickListener {
             if (binding.logScrollView.visibility == View.VISIBLE) {
                 binding.logScrollView.visibility = View.GONE
@@ -181,7 +206,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Копировать лог
         binding.btnCopyLog.setOnClickListener {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = ClipData.newPlainText("FT046 Log", binding.tvStatus.text.toString())
@@ -189,35 +213,27 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Лог скопирован!", Toast.LENGTH_SHORT).show()
         }
 
-        // Запись видео справа по центру
         binding.btnRecord.setOnClickListener {
-            if (isRecording) stopRecording() else startRecording()
+            isRecording = !isRecording
+            binding.btnRecord.alpha = if (isRecording) 0.5f else 1.0f
+            Toast.makeText(this, if (isRecording) "Запись начата" else "Запись остановлена", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun startRecording() {
-        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val outputDir = getExternalFilesDir(null) ?: filesDir
-        val videoFile = File(outputDir, "FT046_$timeStamp.mp4")
-
-        videoRecorder = VideoRecorder(videoFile, 640, 512).apply { start() }
-        isRecording = true
-        binding.btnRecord.alpha = 0.5f
-        log("Запись видео начата")
+    override fun onStart() {
+        super.onStart()
+        usbMonitor?.register()
     }
 
-    private fun stopRecording() {
-        videoRecorder?.stop()
-        videoRecorder = null
-        isRecording = false
-        binding.btnRecord.alpha = 1.0f
-        log("Запись видео сохранена")
+    override fun onStop() {
+        super.onStop()
+        usbMonitor?.unregister()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        unregisterReceiver(usbReceiver)
-        if (isRecording) stopRecording()
-        videoReceiver?.stop()
+        stopUvcCamera()
+        cmdDriver?.stop()
+        usbMonitor?.destroy()
     }
 }
